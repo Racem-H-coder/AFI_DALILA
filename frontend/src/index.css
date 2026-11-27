@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  font-family: Arial, system-ui, sans-serif;
+}
+
+[dir="rtl"] {
+  font-family: "Noto Kufi Arabic", Arial, sans-serif;
+}

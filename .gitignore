@@ -1,0 +1,19 @@
+# Secrets & local config (BNF9)
+.env
+
+# Heavy / local data, reference docs & context (do NOT push)
+data/
+context/
+docs/reference/
+PROJECT_HISTORY.md
+
+# Python / Node / IDE artifacts
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+node_modules/
+frontend/dist/
+.DS_Store
+Thumbs.db
+*.mp4

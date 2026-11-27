@@ -1,0 +1,21 @@
+{
+  "brand": "Agence Foncière Industrielle (AFI) — Tunisie",
+  "source": "docs/reference/Charte_Graphique_AFI.pdf",
+  "colors": {
+    "primary": "#0A6FA9",
+    "primaryDark": "#17598B",
+    "teal": "#2C89AA",
+    "cyan": "#04B4E3",
+    "accentGreen": "#008D36",
+    "accentOrange": "#E94E1B",
+    "accentWarm": "#CE651B",
+    "accentYellow": "#FFED00",
+    "surface": "#E6E8F0",
+    "surfaceMist": "#D4DFE4",
+    "surfaceSage": "#E3ECD6"
+  },
+  "fonts": {
+    "latin": "Arial, system-ui, sans-serif",
+    "arabic": "'Noto Kufi Arabic', 'Monotype Koufi Bold', Arial, sans-serif"
+  }
+}
