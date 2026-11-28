@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, History, Mic, MicOff, Plus, RotateCcw, Send, Square, ThumbsDown, ThumbsUp,
-  Volume2, VolumeX, X, MapPin, Languages,
+  Volume2, VolumeX, X, MapPin, Languages, Hand,
 } from 'lucide-react';
 import { useApp } from '../../state/AppContext';
 import { DATA_MODE, sendChat, sendFeedback } from '../../services/api';
@@ -12,6 +12,9 @@ import MessageContent from './MessageContent';
 import MicConsent from './MicConsent';
 import { useA11y } from '../../a11y/A11yContext';
 import { useDraggableWindow } from '../../hooks/useDraggableWindow';
+
+// Loaded only when "LSF" is first used (it brings Three.js).
+const DalilaSignView = React.lazy(() => import('./DalilaSignView'));
 
 const MAX = 500;
 const SESS_KEY = 'dalila.sessions';
@@ -99,6 +102,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const sendRef = useRef(null);
   // The floating window can be moved by its header (not the full-page chat).
   const win = useDraggableWindow({ enabled: variant === 'drawer', storageKey: 'dalila.chatPos' });
+  const [signing, setSigning] = useState(null); // message signed by Dalila (LSF)
 
   const session = useMemo(() => sessions.find((s) => s.id === currentId) || null, [sessions, currentId]);
   const messages = session?.messages || [];
@@ -463,6 +467,20 @@ export default function ChatPanel({ variant = 'drawer' }) {
                         {voice.speakingId === m.id ? t('chat.stop') : t('chat.play')}
                       </button>
                     )}
+                    {/* Dalila signs this answer (key signs + fingerspelled names and numbers). */}
+                    <button
+                      type="button"
+                      data-a11y-noread
+                      onClick={() => {
+                        voice.stopSpeaking();
+                        setSigning(m);
+                      }}
+                      title={t('chat.signHint')}
+                      className="inline-flex items-center gap-1 font-semibold text-afi-teal hover:text-afi-deep"
+                    >
+                      <Hand size={12} aria-hidden />
+                      {t('chat.sign')}
+                    </button>
                   </div>
                 )}
                 {voice.speakingId === m.id && voice.dialectNotice && (
@@ -567,6 +585,12 @@ export default function ChatPanel({ variant = 'drawer' }) {
           <Send size={17} className="rtl:-scale-x-100" />
         </button>
       </form>
+
+      {signing && (
+        <React.Suspense fallback={null}>
+          <DalilaSignView key={signing.id} message={signing} onClose={() => setSigning(null)} />
+        </React.Suspense>
+      )}
 
       {askConsent && (
         <MicConsent
