@@ -7,7 +7,7 @@ import { zoneItem, zoneKey } from '../../lib/compareItems';
 
 // showMatches: true when lot criteria (surface, budget, auction) are active, so the
 // lot list really is "matching"; otherwise it is labelled as a preview of available lots.
-export default function ZoneCard({ zone, active, onHover, extra, showMatches = true, cardRef }) {
+export default function ZoneCard({ zone, active, onHover, extra, showMatches = true, cardRef, className = '' }) {
   const { t, lang, navigate, isCompared, toggleCompare, openChat } = useApp();
   const inCompare = isCompared(zoneKey(zone.code_zone));
   const lots = zone.matching_lots ?? zone.lots ?? [];
@@ -19,7 +19,7 @@ export default function ZoneCard({ zone, active, onHover, extra, showMatches = t
       ref={cardRef}
       onMouseEnter={() => onHover?.(zone.code_zone)}
       onFocus={() => onHover?.(zone.code_zone)}
-      className={`card flex flex-col overflow-hidden transition ${active ? 'ring-2 ring-afi-cyan' : 'hover:shadow-lift'}`}
+      className={`card flex flex-col overflow-hidden transition ${active ? 'ring-2 ring-afi-cyan' : 'hover:shadow-lift'} ${className}`}
     >
       <div className="flex items-start gap-3 p-4 pb-3">
         <div className="min-w-0 flex-1">
@@ -82,12 +82,15 @@ export default function ZoneCard({ zone, active, onHover, extra, showMatches = t
               {showMatches ? t('search.matching', { n: zone.matching_lots_count ?? lots.length }) : t('land.availablePreview')}
             </p>
             <div className="flex flex-wrap gap-1.5">
-              {lots.slice(0, 6).map((l) => (
+              {lots.slice(0, 6).map((l, i) => (
                 <button
                   key={l.lot_num}
                   type="button"
                   onClick={() => navigate(paths.zone(zone.code_zone), { lot: l.lot_num })}
-                  className={`rounded-lg border px-2 py-1 text-xs font-semibold transition hover:border-afi-orange hover:text-afi-warm ${
+                  // Mobile: 3 lots in the preview (the full list is on the zone page), taller to tap.
+                  className={`rounded-lg border px-2 py-1 text-xs font-semibold transition hover:border-afi-orange hover:text-afi-warm max-md:py-2 ${
+                    i >= 3 ? 'max-md:hidden' : ''
+                  } ${
                     l.lot_status === 'enchere' ? 'border-afi-orange/40 bg-afi-orange/5' : 'border-afi-mist bg-afi-ice/50'
                   }`}
                   title={`${t('explorer.cta')} — Lot ${l.lot_num}`}
@@ -113,12 +116,12 @@ export default function ZoneCard({ zone, active, onHover, extra, showMatches = t
 
       {/* Every action has a visible label (no icon-only buttons). */}
       <div className="grid grid-cols-2 gap-2 border-t border-afi-mist p-3">
-        <button type="button" className="btn-primary col-span-2 px-3 py-2" onClick={() => navigate(paths.zone(zone.code_zone))}>
+        <button type="button" className="btn-primary col-span-2 px-3 py-2 max-md:py-3" onClick={() => navigate(paths.zone(zone.code_zone))}>
           <Compass size={15} aria-hidden /> {t('card.viewZone')}
         </button>
         <button
           type="button"
-          className={`btn-ghost px-2 py-2 text-xs ${inCompare ? '!border-afi-cyan !bg-afi-cyan/10' : ''}`}
+          className={`btn-ghost px-2 py-2 text-xs max-md:py-2.5 ${inCompare ? '!border-afi-cyan !bg-afi-cyan/10' : ''}`}
           onClick={() => toggleCompare(zoneItem(zone))}
           aria-pressed={inCompare}
         >
@@ -126,7 +129,7 @@ export default function ZoneCard({ zone, active, onHover, extra, showMatches = t
         </button>
         <button
           type="button"
-          className="btn-ghost px-2 py-2 text-xs"
+          className="btn-ghost px-2 py-2 text-xs max-md:py-2.5"
           onClick={() => openChat({ context: property, prefill: t('explorer.askPrefill', { name: zone.zone_name_fr }) })}
         >
           <MessageCircle size={14} aria-hidden /> {t('common.askDalila')}

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import gsap from 'gsap';
 import {
-  ArrowLeft, ArrowRight, BadgePercent, Building2, ClipboardList, FastForward, Film, GitCompare, Info,
+  ArrowLeft, ArrowRight, BadgePercent, Building2, ChevronDown, ChevronUp, ClipboardList, FastForward, Film, GitCompare, Info,
   Map as MapIcon, MapPin, MessageCircle, RotateCcw, Ruler, Shuffle, Sparkles, Upload,
 } from 'lucide-react';
 import { useApp } from '../../state/AppContext';
@@ -60,6 +60,9 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
   const [videoOverrides, setVideoOverrides] = useState({});
   const [modeOverride, setModeOverride] = useState(null);
   const [picker, setPicker] = useState(false);
+  // Mobile only: the arrival panel can fold down to the title so the aerial map is visible.
+  const [infoOpen, setInfoOpen] = useState(true);
+  const infoHide = infoOpen ? '' : 'max-md:hidden';
   const [progress, setProgress] = useState(0);
   const root = useRef(null);
   const overviewRef = useRef(null);
@@ -300,8 +303,9 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
       {stage === 'overview' && <div className="pointer-events-none absolute inset-0 bg-afi-ink/25" aria-hidden />}
 
       {/* ===== Top bar ===== */}
-      <div className="absolute inset-x-0 top-0 z-10 flex flex-wrap items-center gap-2 p-4 sm:p-5">
-        <span className="rounded-xl bg-white/95 px-2.5 py-1.5">
+      {/* Mobile (max-md): one line — no logo, inactive modes as icons, picker as an icon. */}
+      <div className="absolute inset-x-0 top-0 z-10 flex flex-wrap items-center gap-2 p-4 sm:p-5 max-md:flex-nowrap max-md:p-2.5">
+        <span className="rounded-xl bg-white/95 px-2.5 py-1.5 max-md:hidden">
           <img src="/assets/logo-afi.png" alt="AFI" className="h-7 w-auto" />
         </span>
         {/* Only modes that actually exist for this property are offered. */}
@@ -326,7 +330,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
                 }`}
               >
                 <Icon size={14} aria-hidden />
-                <span>{t(`explorer.mode.${m}`)}</span>
+                <span className={mode === m ? 'max-md:whitespace-nowrap' : 'max-md:sr-only'}>{t(`explorer.mode.${m}`)}</span>
               </button>
             );
           })}
@@ -341,8 +345,9 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
         )}
         <div className="ms-auto flex items-center gap-2">
           {property.demo && <span className="demo-badge">{t('common.demo')}</span>}
+          {/* Mobile: picker as an icon only (text-[0px] hides the label without changing the markup; aria-label keeps the name). */}
           {properties.length > 1 && (
-            <button type="button" className="btn-glass px-3 py-1.5 text-xs" onClick={() => setPicker((p) => !p)} aria-expanded={picker}>
+            <button type="button" className="btn-glass px-3 py-1.5 text-xs max-md:gap-0 max-md:px-2.5 max-md:py-2 max-md:text-[0px]" onClick={() => setPicker((p) => !p)} aria-expanded={picker} aria-label={t('explorer.pick')}>
               <Shuffle size={14} aria-hidden /> {t('explorer.pick')}
             </button>
           )}
@@ -350,12 +355,12 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
       </div>
 
       {mode === 'sim' && (
-        <div className="absolute start-4 top-[4.5rem] z-10 flex items-center gap-1.5 rounded-lg bg-afi-yellow px-2.5 py-1 text-xs font-bold text-afi-ink sm:start-5">
+        <div className="absolute start-4 top-[4.5rem] z-10 flex items-center gap-1.5 rounded-lg bg-afi-yellow px-2.5 py-1 text-xs font-bold text-afi-ink sm:start-5 max-md:start-2.5 max-md:top-[3.75rem]">
           <Info size={13} aria-hidden /> {t('explorer.simulated')}
         </div>
       )}
       {mode === 'map' && stage === 'arrived' && (property.zoneBoundary || property.boundary || property.groupBoundaries?.length) && (
-        <div className="absolute start-4 top-[4.5rem] z-10 flex flex-wrap gap-2 sm:start-5">
+        <div className="absolute start-4 top-[4.5rem] z-10 flex flex-wrap gap-2 sm:start-5 max-md:end-2.5 max-md:start-2.5 max-md:top-[3.75rem] max-md:gap-1.5 max-md:[&>span]:text-[11px]">
           {(property.demo || property.boundaryKind === 'derived_from_lots') && (
             <span className="rounded-lg bg-white/90 px-2.5 py-1 text-xs font-bold text-afi-deep">
               {property.demo ? t('explorer.boundaryDemo') : t('explorer.boundaryDerived')}
@@ -422,7 +427,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
 
       {/* ===== STAGE 2 — flight HUD ===== */}
       {stage === 'flight' && (
-        <div className="absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-4 p-4 pb-24 sm:p-8 sm:pb-24 lg:pb-8">
+        <div className="absolute inset-x-0 bottom-0 z-10 flex flex-wrap items-end gap-4 p-4 pb-24 sm:p-8 sm:pb-24 lg:pb-8 max-md:pb-6">
           <div className="w-full max-w-md">
             <p className="mb-2 text-sm font-semibold text-white/85">{property.name}</p>
             <div className="h-1.5 overflow-hidden rounded-full bg-white/20" role="progressbar" aria-valuenow={Math.round(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
@@ -437,12 +442,22 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
 
       {/* ===== STAGE 3 — arrival ===== */}
       {stage === 'arrived' && (
-        <div ref={arrivedRef} className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-end p-4 pb-24 sm:p-6 sm:pb-24 lg:flex-row lg:items-end lg:justify-start lg:pb-6">
-          <aside className="glass pointer-events-auto w-full max-h-[78%] overflow-y-auto rounded-2xl bg-afi-ink/55 p-5 lg:w-[400px]">
+        <div ref={arrivedRef} className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-end p-4 pb-24 sm:p-6 sm:pb-24 lg:flex-row lg:items-end lg:justify-start lg:pb-6 max-md:p-2.5 max-md:pb-2.5">
+          {/* Mobile (max-md): a bottom sheet capped at half the screen, foldable to its title so the map shows. */}
+          <aside className="glass pointer-events-auto w-full max-h-[78%] overflow-y-auto rounded-2xl bg-afi-ink/55 p-5 lg:w-[400px] max-md:relative max-md:max-h-[52%] max-md:bg-afi-ink/80 max-md:p-4">
+            <button
+              type="button"
+              onClick={() => setInfoOpen((o) => !o)}
+              aria-expanded={infoOpen}
+              // z-10: the GSAP-animated texts below get their own layer and would otherwise cover the button.
+              className="btn-glass absolute end-3 top-3 z-10 px-2.5 py-1.5 text-xs md:hidden"
+            >
+              {infoOpen ? <><MapIcon size={14} aria-hidden /> {t('explorer.hideInfo')} <ChevronDown size={14} aria-hidden /></> : <><Info size={14} aria-hidden /> {t('explorer.showInfo')} <ChevronUp size={14} aria-hidden /></>}
+            </button>
             <p data-anim className="text-xs font-bold uppercase tracking-wider text-afi-cyan">{t('explorer.arrived')}</p>
-            <h3 data-anim className="mt-1 text-xl font-bold leading-snug">{property.name}</h3>
-            <p data-anim className="mt-1 text-xs text-white/70">{t('common.reference')} · {property.reference}</p>
-            <dl data-anim className="mt-4 grid grid-cols-2 gap-x-5 gap-y-3">
+            <h3 data-anim className="mt-1 text-xl font-bold leading-snug max-md:pe-24 max-md:text-lg">{property.name}</h3>
+            <p data-anim className={`mt-1 text-xs text-white/70 ${infoHide}`}>{t('common.reference')} · {property.reference}</p>
+            <dl data-anim className={`mt-4 grid grid-cols-2 gap-x-5 gap-y-3 ${infoHide}`}>
               <Fact label={t('common.category')} value={t(KIND_LABEL[property.kind])} />
               <Fact label={t('common.governorate')} value={property.governorate} />
               <Fact label={t('common.zone')} value={property.zoneName} />
@@ -452,7 +467,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
               {property.kind !== 'zone' && <Fact label={t('common.total')} value={total} />}
             </dl>
             {property.incentives?.is_regional_development_zone && (
-              <p data-anim className="mt-4 flex items-start gap-2 rounded-xl bg-afi-green/25 p-3 text-xs leading-relaxed">
+              <p data-anim className={`mt-4 flex items-start gap-2 rounded-xl bg-afi-green/25 p-3 text-xs leading-relaxed ${infoHide}`}>
                 <BadgePercent size={15} className="mt-0.5 shrink-0 text-afi-yellow" aria-hidden />
                 <span>
                   <strong>{t('common.devReg')}</strong> — {property.incentives.summary_fr}
@@ -460,7 +475,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
               </p>
             )}
             {infra.length > 0 && (
-              <div data-anim className="mt-4">
+              <div data-anim className={`mt-4 ${infoHide}`}>
                 <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-white/60">{t('explorer.nearby')}</p>
                 <ul className="grid grid-cols-2 gap-1.5 text-xs">
                   {infra.map((c, i) => (
@@ -472,7 +487,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
                 </ul>
               </div>
             )}
-            <div data-anim className="mt-5 grid grid-cols-2 gap-2">
+            <div data-anim className={`mt-5 grid grid-cols-2 gap-2 ${infoHide}`}>
               <button
                 type="button"
                 className="btn-accent col-span-2"

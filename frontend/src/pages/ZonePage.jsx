@@ -159,8 +159,8 @@ export default function ZonePage() {
             <Fact label={t('compare.subsidy')} value={zone.incentives?.max_land_subsidy_pct ? `${zone.incentives.max_land_subsidy_pct} %` : '—'} accent="text-afi-green" />
           </dl>
 
-          {/* Action bar: every key action, visible at once */}
-          <div className="mt-5 flex flex-wrap gap-2 border-t border-afi-mist pt-4">
+          {/* Action bar: every key action, visible at once (mobile: tidy 2-column grid, main action full width) */}
+          <div className="mt-5 flex flex-wrap gap-2 border-t border-afi-mist pt-4 max-md:grid max-md:grid-cols-2 max-md:[&>*:first-child]:col-span-2 max-md:[&>*]:justify-center max-md:[&>*]:px-2 max-md:[&>*]:text-[13px]">
             <button type="button" className="btn-primary" onClick={() => focus(estimateRef)}>
               <Calculator size={16} aria-hidden /> {t('zone.estimate')}
             </button>
@@ -209,7 +209,7 @@ export default function ZonePage() {
                 <X size={18} />
               </button>
             </div>
-            <div className="mt-4 flex flex-wrap gap-2">
+            <div className="mt-4 flex flex-wrap gap-2 max-md:grid max-md:grid-cols-2 max-md:[&>*]:justify-center max-md:[&>*]:px-2 max-md:[&>*]:text-[13px]">
               <button type="button" aria-pressed={selInCompare} onClick={() => toggleCompare(selItems)} className={`btn-ghost ${selInCompare ? '!border-afi-cyan !bg-afi-cyan/10' : ''}`}>
                 {selInCompare ? <Check size={16} aria-hidden /> : <Plus size={16} aria-hidden />} {selInCompare ? t('common.inCompare') : t('common.compare')}
               </button>
@@ -229,7 +229,7 @@ export default function ZonePage() {
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
           {/* ===== Tabs ===== */}
           <section className="card min-w-0 p-5">
-            <div role="tablist" aria-label={zone.zone_name_fr} className="-mx-1 flex flex-wrap gap-1 border-b border-afi-mist pb-3">
+            <div role="tablist" aria-label={zone.zone_name_fr} className="-mx-1 flex flex-wrap gap-1 border-b border-afi-mist pb-3 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none]">
               {TABS.map((k) => (
                 <button
                   key={k}
@@ -239,7 +239,7 @@ export default function ZonePage() {
                   aria-selected={tab === k}
                   aria-controls={`panel-${k}`}
                   onClick={() => setTab(k)}
-                  className={`rounded-lg px-3 py-1.5 text-sm font-semibold ${tab === k ? 'bg-afi-deep text-white' : 'text-slate-600 hover:bg-afi-ice'}`}
+                  className={`rounded-lg px-3 py-1.5 text-sm font-semibold max-md:shrink-0 max-md:whitespace-nowrap max-md:py-2.5 ${tab === k ? 'bg-afi-deep text-white' : 'text-slate-600 hover:bg-afi-ice'}`}
                 >
                   {t(`zone.tab.${k}`)}
                   {k === 'lots' && <span className="ms-1.5 text-xs opacity-80">{zone.available_lots_count}</span>}

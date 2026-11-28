@@ -7,6 +7,13 @@ import { DATA_MODE, synthesize, transcribe } from '../services/api';
 
 const SR = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
 
+// Dictation ends after this much silence once the user has started talking.
+export const SILENCE_MS = 3500;
+// Before the first word, wait longer so the user has time to start speaking.
+const START_GRACE_MS = 8000;
+// Mic level (RMS, 0..1) above which the recording fallback counts it as speech.
+const SPEECH_LEVEL = 0.02;
+
 /** Remove response markers so the synthesizer reads clean text. */
 export function speakableText(msg) {
   return String(msg || '')
@@ -26,6 +33,38 @@ function pickVoice(code) {
   if (exact) return exact;
   const base = code.split('-')[0].toLowerCase();
   return voices.find((v) => v.lang?.toLowerCase().startsWith(base)) || null;
+}
+
+/**
+ * Calls onSilence once the mic has been quiet for SILENCE_MS after the user
+ * started talking (or for START_GRACE_MS if they never do). Returns a cleanup.
+ */
+export function watchSilence(stream, onSilence) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return () => {};
+  const ctx = new Ctx();
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  ctx.createMediaStreamSource(stream).connect(analyser);
+  const buf = new Float32Array(analyser.fftSize);
+  const started = Date.now();
+  let spoke = false;
+  let lastSound = started;
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i += 1) sum += buf[i] * buf[i];
+    const now = Date.now();
+    if (Math.sqrt(sum / buf.length) > SPEECH_LEVEL) {
+      spoke = true;
+      lastSound = now;
+    }
+    if (spoke ? now - lastSound >= SILENCE_MS : now - started >= START_GRACE_MS) onSilence();
+  }, 100);
+  return () => {
+    clearInterval(timer);
+    ctx.close().catch(() => {});
+  };
 }
 
 export function useVoice({ lang, onFinal }) {
@@ -69,30 +108,42 @@ export function useVoice({ lang, onFinal }) {
       const rec = new SR();
       rec.lang = meta.speech;
       rec.interimResults = true;
-      rec.continuous = false;
+      // Continuous: the browser's own end-of-speech cut (~1-2 s) is too short,
+      // so we end the dictation ourselves after SILENCE_MS without new words.
+      rec.continuous = true;
       rec.maxAlternatives = 1;
-      let finalText = '';
+      // Keep the whole transcript heard so far. Some browsers end recognition
+      // (user presses stop, silence timeout) without ever flagging a result as
+      // final: the last interim text is then what the user said.
+      let heard = '';
+      let silenceTimer = null;
+      const stopAfter = (ms) => {
+        clearTimeout(silenceTimer);
+        silenceTimer = setTimeout(() => rec.stop(), ms);
+      };
       rec.onresult = (e) => {
         let txt = '';
-        for (let i = e.resultIndex; i < e.results.length; i += 1) {
-          txt += e.results[i][0].transcript;
-          if (e.results[i].isFinal) finalText = txt;
-        }
+        for (let i = 0; i < e.results.length; i += 1) txt += e.results[i][0].transcript;
+        heard = txt;
         setInterim(txt);
+        stopAfter(SILENCE_MS);
       };
       rec.onerror = (e) => {
         if (e.error === 'not-allowed' || e.error === 'service-not-allowed') setError('denied');
         else if (e.error !== 'no-speech' && e.error !== 'aborted') setError('unavailable');
       };
       rec.onend = () => {
+        clearTimeout(silenceTimer);
         setListening(false);
         recRef.current = null;
-        if (finalText.trim()) finalRef.current?.(finalText.trim());
+        setInterim('');
+        if (heard.trim()) finalRef.current?.(heard.trim());
       };
       recRef.current = rec;
       try {
         rec.start();
         setListening(true);
+        stopAfter(START_GRACE_MS);
       } catch {
         setError('unavailable');
       }
@@ -103,8 +154,10 @@ export function useVoice({ lang, onFinal }) {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const chunks = [];
       const mr = new MediaRecorder(stream);
+      const stopSilenceWatch = watchSilence(stream, () => mr.state === 'recording' && mr.stop());
       mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
       mr.onstop = async () => {
+        stopSilenceWatch();
         stream.getTracks().forEach((tr) => tr.stop());
         setListening(false);
         try {

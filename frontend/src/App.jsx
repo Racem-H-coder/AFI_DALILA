@@ -49,7 +49,9 @@ function Shell() {
   }, [onChatPage]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className="flex min-h-screen flex-col">
+    // Mobile only: room at the bottom so the floating Dalila button and the
+    // comparison bar never hide the last content of the page.
+    <div className="flex min-h-screen flex-col max-md:pb-20">
       <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:start-3 focus:top-3 focus:z-[2000] focus:rounded-lg focus:bg-white focus:px-4 focus:py-2 focus:font-bold">
         Aller au contenu
       </a>

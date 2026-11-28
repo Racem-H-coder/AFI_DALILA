@@ -116,7 +116,15 @@ export default function ChatPanel({ variant = 'drawer' }) {
     }
     return null;
   }, [messages]);
-  const voice = useVoice({ lang: detectedLang || lang, onFinal: (txt) => sendRef.current?.(txt) });
+  // Dictated text is sent right away; if it can't be sent (a reply is still
+  // loading), it lands in the input so the user can send it with one click.
+  const voice = useVoice({
+    lang: detectedLang || lang,
+    onFinal: async (txt) => {
+      const sent = await sendRef.current?.(txt);
+      if (sent === false) setInput(txt);
+    },
+  });
 
   // Auto-scroll on new content.
   useEffect(() => {
@@ -137,7 +145,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const send = useCallback(
     async (raw) => {
       const text = String(raw || '').trim().slice(0, MAX);
-      if (!text || busy) return;
+      if (!text || busy) return false;
       let sid = currentId;
       let base = session;
       if (!base) {

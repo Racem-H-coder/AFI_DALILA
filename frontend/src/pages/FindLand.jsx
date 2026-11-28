@@ -15,7 +15,7 @@ import { EmptyState, ErrorState, SkeletonCards } from '../components/shared/Stat
 // Every filter, the sort order and the mobile view live in the URL
 // (shareable, restored by Back). Data: GET /api/zones (backend/app_frontend.py).
 
-const FILTER_KEYS = ['q', 'governorate', 'minSurface', 'maxSurface', 'maxPrice', 'budget', 'devRegOnly', 'enchereOnly', 'near', 'dist', 'hidden'];
+const FILTER_KEYS = ['q', 'governorate', 'zone', 'minSurface', 'maxSurface', 'maxPrice', 'budget', 'devRegOnly', 'enchereOnly', 'near', 'dist', 'hidden'];
 const SORTS = ['relevance', 'price_asc', 'price_desc', 'lots_desc', 'surface_desc', 'name_asc', 'distance_asc'];
 
 const norm = (s) =>
@@ -141,14 +141,21 @@ export default function FindLand() {
     };
   }, [params.q, backendKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Client-side text search + sorting on the returned zones.
+  // Client-side zone choice (zone list), text search (old shared links) + sorting.
   const zones = useMemo(() => {
     const q = norm(params.q);
     const list = (res?.zones || []).filter(
-      (z) => !q || [z.zone_name_fr, z.zone_name_ar, z.governorate_fr, z.governorate_ar].some((v) => norm(v).includes(q))
+      (z) =>
+        (!params.zone || String(z.code_zone) === params.zone) &&
+        (!q || [z.zone_name_fr, z.zone_name_ar, z.governorate_fr, z.governorate_ar].some((v) => norm(v).includes(q)))
     );
     return sortZones(list, sort);
-  }, [res, params.q, sort]);
+  }, [res, params.q, params.zone, sort]);
+
+  // Mobile only: the list shows MOBILE_PAGE zones, then "show more" (desktop always shows them all).
+  const MOBILE_PAGE = 12;
+  const [mobileShown, setMobileShown] = useState(MOBILE_PAGE);
+  useEffect(() => setMobileShown(MOBILE_PAGE), [backendKey, params.zone, params.q, sort]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const lotCriteria = !!(params.minSurface || params.maxSurface || params.budget || params.enchereOnly === 'true');
   const withoutGps = zones.filter((z) => z.gps?.lat == null).length;
@@ -182,8 +189,8 @@ export default function FindLand() {
     <>
       <PageHeader title={t('nav.findLand')} subtitle={t('land.subtitle')} />
       <div className="container-afi mt-6 space-y-4">
-        <FilterBar params={params} onChange={setParams} governorates={govs} />
-        <ActiveFilterChips params={params} onChange={setParams} onClear={clearFilters} />
+        <FilterBar params={params} onChange={setParams} governorates={govs} zones={res?.zones || []} />
+        <ActiveFilterChips params={params} onChange={setParams} onClear={clearFilters} zones={res?.zones || []} />
 
         {/* Backend policy: when no zone of the public map matches, results widen to the other zones. */}
         {state === 'ready' && res?.visibility_policy === 'zone_show_1_fallback_all' && params.hidden !== 'true' && (
@@ -223,7 +230,7 @@ export default function FindLand() {
                   role="tab"
                   aria-selected={view === v}
                   onClick={() => setParams({ view: v === 'list' ? '' : v })}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold ${view === v ? 'bg-afi-deep text-white' : 'text-slate-600'}`}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold max-md:px-4 max-md:py-2.5 max-md:text-sm ${view === v ? 'bg-afi-deep text-white' : 'text-slate-600'}`}
                 >
                   <Icon size={14} aria-hidden /> {t(k)}
                 </button>
@@ -243,9 +250,10 @@ export default function FindLand() {
               <EmptyState onReset={clearFilters} />
             ) : (
               <div className={`grid gap-4 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 ${state === 'loading' ? 'opacity-60' : ''}`}>
-                {zones.map((z) => (
+                {zones.map((z, i) => (
                   <ZoneCard
                     key={z.code_zone}
+                    className={i >= mobileShown ? 'max-md:hidden' : ''}
                     zone={z}
                     cardRef={(el) => (cardRefs.current[z.code_zone] = el)}
                     active={hover === z.code_zone || selected === z.code_zone}
@@ -261,6 +269,11 @@ export default function FindLand() {
                   />
                 ))}
               </div>
+            )}
+            {state === 'ready' && zones.length > mobileShown && (
+              <button type="button" className="btn-ghost mt-4 w-full justify-center py-3 md:hidden" onClick={() => setMobileShown((n) => n + MOBILE_PAGE)}>
+                {t('land.showMoreZones', { n: Math.min(MOBILE_PAGE, zones.length - mobileShown), shown: mobileShown, total: zones.length })}
+              </button>
             )}
           </section>
 
