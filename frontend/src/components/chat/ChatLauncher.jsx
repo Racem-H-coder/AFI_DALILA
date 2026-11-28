@@ -26,7 +26,7 @@ export default function ChatLauncher() {
       <span className="hidden text-sm font-bold sm:inline">{t('chat.open')}</span>
       <ChevronRight size={16} className="hidden transition group-hover:translate-x-0.5 rtl:-scale-x-100 sm:inline" aria-hidden />
       <span className="rounded-full bg-white p-0.5">
-        <DalilaAvatar size={48} ring={false} status />
+        <DalilaAvatar size={48} ring={false} status animated />
       </span>
     </button>
   );

@@ -265,7 +265,13 @@ export default function ChatPanel({ variant = 'drawer' }) {
     <section className={shell} role={isDrawer ? 'dialog' : 'region'} aria-label="Dalila" aria-modal={isDrawer || undefined}>
       {/* Header */}
       <header className="relative flex items-center gap-3 overflow-hidden bg-gradient-to-r from-afi-deep to-afi-blue px-4 py-3 text-white sm:rounded-t-3xl">
-        <DalilaAvatar size={44} status />
+        {/* Animated Dalila: her expression follows the conversation. */}
+        <DalilaAvatar
+          size={44}
+          status
+          animated
+          state={voice.listening ? 'listening' : busy ? 'thinking' : voice.speakingId ? 'speaking' : 'idle'}
+        />
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-bold leading-tight">{t('chat.title')}</h2>
           <p className="truncate text-xs text-white/80">{t('chat.subtitle')}</p>

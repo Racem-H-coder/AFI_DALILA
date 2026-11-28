@@ -1,67 +1,66 @@
-import React, { useEffect, useRef, useState } from 'react';
-import gsap from 'gsap';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight, BadgePercent, CheckCircle2, ClipboardCheck, Compass, Languages, MapPinned, Mic, Search, ShieldCheck, Waypoints, Volume2,
 } from 'lucide-react';
 import { useApp } from '../state/AppContext';
 import { LANGUAGES } from '../i18n/languages';
-import { getGovernorates, searchZones } from '../services/api';
+import { DATA_MODE, getGovernorates, searchZones } from '../services/api';
 import ZoneMap from '../components/map/ZoneMap';
 import ZoneCard from '../components/property/ZoneCard';
 import DalilaAvatar from '../components/chat/DalilaAvatar';
+import DalilaHero from '../components/landing/DalilaHero';
 import { paths } from '../lib/router';
 
-// Animations only enhance: content is visible by default and is animated in
-// only when the page is actually on screen (never stuck invisible).
-const canAnimate = () =>
-  document.visibilityState === 'visible' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-// Safety net: whatever the frame rate (slow device, throttled tab), an entrance
-// animation is forced to its end after 1.6 s so content is never left hidden.
-function enter(target, vars) {
-  const tw = gsap.from(target, { ...vars, clearProps: 'all' });
-  setTimeout(() => tw.progress(1), 1600);
-  return tw;
-}
-
-function useReveal() {
-  const ref = useRef(null);
-  useEffect(() => {
-    const root = ref.current;
-    if (!root) return undefined;
-    const items = root.querySelectorAll('[data-reveal]');
-    const io = new IntersectionObserver(
-      (entries) =>
-        entries.forEach((e) => {
-          if (e.isIntersecting) {
-            if (canAnimate()) enter(e.target, { autoAlpha: 0, y: 28, duration: 0.7, ease: 'power3.out' });
-            io.unobserve(e.target);
-          }
-        }),
-      { threshold: 0.15 }
-    );
-    items.forEach((i) => io.observe(i));
-    return () => io.disconnect();
-  }, []);
-  return ref;
-}
+// The home page renders complete on the first frame: no entrance fades or
+// scroll reveals (all content is in place at once), and the data shown here
+// (zone count, map markers, opportunities, governorates) comes from the last
+// visit's copy while the live request refreshes it in the background.
+const CACHE_KEY = `dalila.landing.v1.${DATA_MODE}`;
+const readCache = () => {
+  try {
+    return JSON.parse(localStorage.getItem(CACHE_KEY)) || {};
+  } catch {
+    return {};
+  }
+};
+// When the site opens on the home page, the requests start as soon as this
+// module loads (app start), not after the first render.
+let landingData = null;
+const loadLandingData = () => {
+  landingData ??= Promise.allSettled([searchZones({ limit: 200 }), getGovernorates()]);
+  return landingData;
+};
+if (typeof window !== 'undefined' && /^(#\/?)?$/.test(window.location.hash)) loadLandingData();
 
 export default function Landing() {
   const { t, openChat, navigate, setLang, lang } = useApp();
-  const [zones, setZones] = useState([]);
-  const [govCount, setGovCount] = useState(null);
-  const root = useReveal();
-  const hero = useRef(null);
+  const [zones, setZones] = useState(() => readCache().zones || []);
+  const [govCount, setGovCount] = useState(() => readCache().govCount ?? null);
 
   useEffect(() => {
-    searchZones({ limit: 200 }).then((r) => setZones(r.zones)).catch(() => setZones([]));
-    getGovernorates().then((g) => setGovCount(g.filter((x) => x.zones > 0).length)).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!hero.current || !canAnimate()) return;
-    enter(hero.current.querySelectorAll('[data-hero]'), { autoAlpha: 0, y: 30, duration: 0.8, stagger: 0.1, ease: 'power3.out' });
-    enter(hero.current.querySelector('[data-mascot]'), { autoAlpha: 0, x: 40, duration: 1, delay: 0.2, ease: 'power3.out' });
+    let alive = true;
+    loadLandingData().then(([z, g]) => {
+      landingData = null; // the next visit of the page fetches fresh data again
+      if (!alive) return;
+      const next = readCache();
+      if (z.status === 'fulfilled') {
+        setZones(z.value.zones);
+        next.zones = z.value.zones;
+      }
+      if (g.status === 'fulfilled') {
+        const n = g.value.filter((x) => x.zones > 0).length;
+        setGovCount(n);
+        next.govCount = n;
+      }
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify(next));
+      } catch {
+        /* storage full or disabled: the page still works, just without the instant copy */
+      }
+    });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const caps = [
@@ -83,9 +82,9 @@ export default function Landing() {
     .slice(0, 3);
 
   return (
-    <div ref={root}>
+    <div>
       {/* ================= HERO ================= */}
-      <section ref={hero} className="relative overflow-hidden bg-gradient-to-br from-afi-deep via-afi-blue to-afi-teal text-white">
+      <section className="relative overflow-hidden bg-gradient-to-br from-afi-deep via-afi-blue to-afi-teal text-white">
         <div className="pointer-events-none absolute inset-0 opacity-35 mix-blend-luminosity" aria-hidden>
           <ZoneMap zones={zones} interactive={false} initial={{ center: [34.6, 10.6], zoom: 6 }} />
         </div>
@@ -119,16 +118,11 @@ export default function Landing() {
               ))}
             </dl>
           </div>
-          <div data-mascot className="relative mx-auto hidden h-[520px] w-full max-w-sm lg:block">
+          {/* Wider than before (max-w-sm → 31rem): the mascot kit places its speech bubble beside Dalila. */}
+          <div data-mascot className="relative mx-auto hidden h-[520px] w-full max-w-[31rem] lg:block">
             <div className="absolute inset-x-6 bottom-0 top-16 rounded-[2.5rem] bg-white/10 backdrop-blur-sm" aria-hidden />
-            <img
-              src="/assets/dalila-mascot.png"
-              alt="Dalila, conseillère IA de l'AFI"
-              className="relative mx-auto h-full w-auto object-contain drop-shadow-2xl"
-            />
-            <div className="glass absolute -start-6 top-24 max-w-[230px] rounded-2xl rounded-es-md p-3 text-sm shadow-lift">
-              « n7eb terrain f Sfax » → <strong>{t('cap.lang.t')}</strong>
-            </div>
+            {/* Animated Dalila (hero mascot kit): poses, typed speech bubble, follows the cursor. */}
+            <DalilaHero alt="Dalila, conseillère IA de l'AFI" />
           </div>
         </div>
       </section>
