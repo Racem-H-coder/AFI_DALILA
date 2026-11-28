@@ -2,10 +2,82 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  font-family: Arial, system-ui, sans-serif;
+@layer base {
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: Arial, system-ui, sans-serif;
+    @apply bg-afi-ice text-afi-ink antialiased;
+  }
+  [dir='rtl'] body, [dir='rtl'] {
+    font-family: 'Noto Kufi Arabic', 'Monotype Koufi Bold', Arial, sans-serif;
+  }
+  :focus-visible {
+    outline: 3px solid #04B4E3;
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
 }
 
-[dir="rtl"] {
-  font-family: "Noto Kufi Arabic", Arial, sans-serif;
+@layer components {
+  .container-afi { @apply mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8; }
+  .card { @apply rounded-2xl border border-afi-mist/80 bg-white shadow-card; }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold
+      transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary { @apply btn bg-afi-deep text-white hover:bg-afi-blue; }
+  .btn-accent { @apply btn bg-afi-orange text-white hover:bg-afi-warm; }
+  .btn-ghost { @apply btn border border-afi-mist bg-white text-afi-deep hover:bg-afi-ice; }
+  .btn-glass { @apply btn border border-white/30 bg-white/15 text-white backdrop-blur-md hover:bg-white/25; }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold;
+  }
+  .glass {
+    @apply border border-white/25 bg-white/15 backdrop-blur-xl;
+  }
+  .input {
+    @apply w-full rounded-xl border border-afi-mist bg-white px-3 py-2.5 text-sm text-afi-ink
+      placeholder:text-slate-400 focus:border-afi-cyan focus:outline-none focus:ring-2 focus:ring-afi-cyan/30;
+  }
+  .label { @apply mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500; }
+  .section-title { @apply text-2xl font-bold tracking-tight text-afi-deep sm:text-3xl; }
+  .demo-badge {
+    @apply inline-flex items-center gap-1 rounded-md bg-afi-yellow/80 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-afi-ink;
+  }
+}
+
+/* Leaflet container must inherit rounded corners */
+.leaflet-container { font-family: inherit; background: #D4DFE4; }
+.afi-marker {
+  display: grid; place-items: center;
+  width: 34px; height: 34px; border-radius: 9999px;
+  background: #17598B; color: #fff; font-weight: 700; font-size: 12px;
+  border: 3px solid #fff; box-shadow: 0 4px 12px rgba(11,42,66,.35);
+}
+.afi-marker.is-active { background: #E94E1B; }
+.afi-marker.is-dr { background: #008D36; }
+.infra-marker {
+  display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px;
+  background: #fff; color: #17598B; border: 2px solid #2C89AA; font-size: 13px;
+  box-shadow: 0 3px 8px rgba(11,42,66,.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.leaflet-tooltip.afi-shape-label {
+  background: rgba(11, 42, 66, .85); color: #fff; border: 0; border-radius: 8px;
+  font-weight: 700; font-size: 12px; padding: 3px 8px; box-shadow: none;
+}
+.leaflet-tooltip.afi-shape-label::before { display: none; }
+.afi-shape-lot, .afi-shape-group { animation: afi-draw 1.2s ease-out both; }
+@keyframes afi-draw {
+  from { stroke-dasharray: 2000; stroke-dashoffset: 2000; fill-opacity: 0; }
+  to { stroke-dasharray: 2000; stroke-dashoffset: 0; }
 }
