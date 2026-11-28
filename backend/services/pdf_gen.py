@@ -1,21 +1,96 @@
-"""Phase 3 — AFI-Branded Investor Pre-Dossier PDF Generator (BF11) using ReportLab."""
+"""Phase 3 (Hardened) — AFI-Branded Investor Pre-Dossier PDF Generator (BF11) using ReportLab.
+
+Security & Integrity Guarantees:
+  - Strictly XML/HTML-escapes ALL user-supplied strings (`html.escape`) before passing to ReportLab
+    Paragraphs so unclosed tags (`<b>unclosed`) or markup (`<img ...>`) render literally with zero HTTP 500.
+  - Validates finite positive `surface_m2` before formatting.
+  - Embeds a Windows Arabic-capable TrueType font (`arial.ttf` / `tahoma.ttf`) with `arabic_reshaper`
+    + `python-bidi` so Arabic text renders legibly and never loses its glyphs.
+  - Only renders authoritative server-fetched AFI zone data (never client-forged prices/lots).
+"""
 
 from __future__ import annotations
 
+import html
 import io
+import math
+import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+try:
+    import arabic_reshaper
+    from bidi.algorithm import get_display as bidi_get_display
+except ImportError:  # pragma: no cover
+    arabic_reshaper = None
+    bidi_get_display = None
 
 AFI_DEEP_BLUE = colors.HexColor("#17598B")
 AFI_BLUE = colors.HexColor("#0A6FA9")
 AFI_GREEN = colors.HexColor("#008D36")
 AFI_ICE = colors.HexColor("#E6E8F0")
+
+ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+
+_FONT_REGULAR = "Helvetica"
+_FONT_BOLD = "Helvetica-Bold"
+_FONT_ITALIC = "Helvetica-Oblique"
+_FONTS_INITIALIZED = False
+
+
+def _ensure_unicode_fonts() -> tuple[str, str, str]:
+    """Register a Windows Arabic-capable TrueType font once so Arabic & French glyphs render cleanly."""
+    global _FONT_REGULAR, _FONT_BOLD, _FONT_ITALIC, _FONTS_INITIALIZED
+    if _FONTS_INITIALIZED:
+        return _FONT_REGULAR, _FONT_BOLD, _FONT_ITALIC
+
+    candidates = [
+        (Path(r"C:\Windows\Fonts\arial.ttf"), Path(r"C:\Windows\Fonts\arialbd.ttf"), Path(r"C:\Windows\Fonts\ariali.ttf")),
+        (Path(r"C:\Windows\Fonts\tahoma.ttf"), Path(r"C:\Windows\Fonts\tahomabd.ttf"), Path(r"C:\Windows\Fonts\tahoma.ttf")),
+        (Path(r"C:\Windows\Fonts\seguiemj.ttf"), Path(r"C:\Windows\Fonts\seguisb.ttf"), Path(r"C:\Windows\Fonts\segoeuii.ttf")),
+    ]
+    for reg_p, bold_p, ital_p in candidates:
+        if reg_p.exists():
+            try:
+                pdfmetrics.registerFont(TTFont("AfiUnicode", str(reg_p)))
+                _FONT_REGULAR = "AfiUnicode"
+                if bold_p.exists():
+                    pdfmetrics.registerFont(TTFont("AfiUnicodeBold", str(bold_p)))
+                    _FONT_BOLD = "AfiUnicodeBold"
+                else:
+                    _FONT_BOLD = "AfiUnicode"
+                if ital_p.exists():
+                    pdfmetrics.registerFont(TTFont("AfiUnicodeItalic", str(ital_p)))
+                    _FONT_ITALIC = "AfiUnicodeItalic"
+                else:
+                    _FONT_ITALIC = "AfiUnicode"
+                break
+            except Exception:
+                continue
+
+    _FONTS_INITIALIZED = True
+    return _FONT_REGULAR, _FONT_BOLD, _FONT_ITALIC
+
+
+def _safe_pdf_text(val: Any) -> str:
+    """Escape XML/HTML markup and reshape/reorder Arabic text for ReportLab Paragraphs."""
+    raw = "" if val is None else str(val)
+    raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw).strip()
+    if ARABIC_CHAR_RE.search(raw) and arabic_reshaper is not None and bidi_get_display is not None:
+        try:
+            raw = bidi_get_display(arabic_reshaper.reshape(raw))
+        except Exception:
+            pass
+    return html.escape(raw, quote=False).replace("\n", "<br/>")
 
 
 def generate_predossier_pdf(
@@ -26,6 +101,12 @@ def generate_predossier_pdf(
     notes: Optional[str] = None,
 ) -> bytes:
     """Generate an AFI-branded pre-dossier PDF bytes buffer (marked as indicative pre-dossier)."""
+    if surface_m2 is not None:
+        if not isinstance(surface_m2, (int, float)) or isinstance(surface_m2, bool) or not math.isfinite(float(surface_m2)) or float(surface_m2) <= 0:
+            raise ValueError("surface_m2 must be a finite positive number.")
+
+    font_reg, font_bold, font_ital = _ensure_unicode_fonts()
+
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf,
@@ -41,15 +122,15 @@ def generate_predossier_pdf(
     title_style = ParagraphStyle(
         "AfiTitle",
         parent=styles["Heading1"],
-        fontName="Helvetica-Bold",
-        fontSize=16,
+        fontName=font_bold,
+        fontSize=15,
         textColor=colors.white,
         leading=20,
     )
     h2_style = ParagraphStyle(
         "AfiH2",
         parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
+        fontName=font_bold,
         fontSize=12,
         textColor=AFI_DEEP_BLUE,
         spaceBefore=10,
@@ -58,14 +139,31 @@ def generate_predossier_pdf(
     body_style = ParagraphStyle(
         "AfiBody",
         parent=styles["BodyText"],
-        fontName="Helvetica",
+        fontName=font_reg,
         fontSize=9.5,
         leading=13.5,
+    )
+    cell_style = ParagraphStyle(
+        "AfiCell",
+        parent=styles["BodyText"],
+        fontName=font_reg,
+        fontSize=8.5,
+        leading=11.5,
+    )
+    cell_bold_style = ParagraphStyle(
+        "AfiCellBold",
+        parent=cell_style,
+        fontName=font_bold,
+    )
+    cell_header_style = ParagraphStyle(
+        "AfiCellHeader",
+        parent=cell_bold_style,
+        textColor=colors.white,
     )
     disclaimer_style = ParagraphStyle(
         "AfiDisclaimer",
         parent=styles["BodyText"],
-        fontName="Helvetica-Oblique",
+        fontName=font_ital,
         fontSize=8.5,
         textColor=colors.HexColor("#7F1D1D"),
         leading=12,
@@ -112,42 +210,50 @@ def generate_predossier_pdf(
     )
     story.append(Spacer(1, 0.3 * cm))
 
-    # Project summary
+    # Project summary (all user text strictly escaped + Arabic-shaped)
     story.append(Paragraph("1. Synthèse du projet d'investissement", h2_style))
+    surf_display = f"{int(round(float(surface_m2))):,} m²".replace(",", " ") if surface_m2 is not None else "À préciser"
     proj_rows = [
-        ["Nature du projet", investor_project or "Projet industriel"],
-        ["Gouvernorat / Région ciblée", governorate or "À préciser"],
-        ["Superficie souhaitée", f"{int(surface_m2):,} m²".replace(",", " ") if surface_m2 else "À préciser"],
+        [Paragraph("Nature du projet", cell_bold_style), Paragraph(_safe_pdf_text(investor_project or "Projet industriel"), cell_style)],
+        [Paragraph("Gouvernorat / Région ciblée", cell_bold_style), Paragraph(_safe_pdf_text(governorate or "À préciser"), cell_style)],
+        [Paragraph("Superficie souhaitée", cell_bold_style), Paragraph(_safe_pdf_text(surf_display), cell_style)],
     ]
     proj_tbl = Table(proj_rows, colWidths=[5.5 * cm, 11.9 * cm])
     proj_tbl.setStyle(
         TableStyle(
             [
                 ("BACKGROUND", (0, 0), (0, -1), AFI_ICE),
-                ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
-                ("FONTSIZE", (0, 0), (-1, -1), 9.5),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
                 ("PADDING", (0, 0), (-1, -1), 6),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ]
         )
     )
     story.append(proj_tbl)
 
-    # Recommended zones table
-    story.append(Paragraph("2. Zones industrielles & lots recommandés (données officielles AFI)", h2_style))
+    # Recommended zones table (server-side verified AFI zones only)
+    story.append(Paragraph("2. Zones industrielles &amp; lots recommandés (données officielles AFI)", h2_style))
     zones = zones or []
     if zones:
-        z_rows = [["Zone (Code)", "Gouvernorat", "Prix/m²", "Lots libres", "Dév. Régional / Subvention"]]
+        z_rows: list[list[Any]] = [
+            [
+                Paragraph("Zone (Code)", cell_header_style),
+                Paragraph("Gouvernorat", cell_header_style),
+                Paragraph("Prix/m²", cell_header_style),
+                Paragraph("Lots libres", cell_header_style),
+                Paragraph("Dév. Régional / Subvention", cell_header_style),
+            ]
+        ]
         for z in zones[:6]:
             prix = f"{z.get('prix_m2_dt')} DT/m²" if z.get("prix_m2_dt") else "Sur demande"
             dr = "Oui (jusqu'à 85 % APII)" if z.get("zone_devReg") == 1 else "Standard"
             z_rows.append(
                 [
-                    f"{z.get('zone_name_fr', '')} ({z.get('code_zone', '')})",
-                    str(z.get("governorate_fr", "")),
-                    prix,
-                    str(z.get("available_lots_count", 0)),
-                    dr,
+                    Paragraph(_safe_pdf_text(f"{z.get('zone_name_fr', '')} ({z.get('code_zone', '')})"), cell_style),
+                    Paragraph(_safe_pdf_text(z.get("governorate_fr", "")), cell_style),
+                    Paragraph(_safe_pdf_text(prix), cell_style),
+                    Paragraph(_safe_pdf_text(str(z.get("available_lots_count", 0))), cell_style),
+                    Paragraph(_safe_pdf_text(dr), cell_style),
                 ]
             )
         z_tbl = Table(z_rows, colWidths=[4.8 * cm, 2.8 * cm, 2.5 * cm, 2.1 * cm, 5.2 * cm])
@@ -155,12 +261,10 @@ def generate_predossier_pdf(
             TableStyle(
                 [
                     ("BACKGROUND", (0, 0), (-1, 0), AFI_BLUE),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                    ("FONTSIZE", (0, 0), (-1, -1), 8.5),
                     ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
                     ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, AFI_ICE]),
                     ("PADDING", (0, 0), (-1, -1), 5),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ]
             )
         )
@@ -169,7 +273,7 @@ def generate_predossier_pdf(
         story.append(Paragraph("Aucune zone sélectionnée pour le moment.", body_style))
 
     # Incentives & Required documents checklist
-    story.append(Paragraph("3. Incitations & Pièces usuelles pour l'acquisition d'un lot AFI", h2_style))
+    story.append(Paragraph("3. Incitations &amp; Pièces usuelles pour l'acquisition d'un lot AFI", h2_style))
     checklist = [
         "• <b>Subvention Développement Régional :</b> déduction APII pouvant atteindre jusqu'à 85 % du prix du terrain (selon zone et éligibilité officielle du projet).",
         "• <b>Pièces de base :</b> demande d'acquisition de lot, attestation de déclaration d'investissement (APII / APIA / TIA), étude technico-économique sommaire, copie CIN / RNE du représentant légal.",
@@ -181,7 +285,7 @@ def generate_predossier_pdf(
 
     if notes:
         story.append(Paragraph("4. Notes complémentaires", h2_style))
-        story.append(Paragraph(notes, body_style))
+        story.append(Paragraph(_safe_pdf_text(notes), body_style))
 
     doc.build(story)
     return buf.getvalue()

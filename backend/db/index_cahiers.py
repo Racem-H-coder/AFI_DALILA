@@ -10,6 +10,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -29,10 +30,25 @@ DB_PATH = PROJECT_ROOT / "data" / "afi.db"
 OUTPUT_PATH = PROJECT_ROOT / "data" / "zone_cahiers_index.json"
 WIN_OCR_SCRIPT = Path(__file__).resolve().parent / "win_ocr.ps1"
 
-# Max pages per scanned PDF to OCR (covers cover, TOC, vocation, allowed/forbidden activities,
-# urban rules COS/CUF/height, and key obligations in AFI cahiers des charges).
+# Max pages per scanned PDF to OCR by default; flagship demo zones always get 100% full-page OCR
 OCR_MAX_PAGES_PER_PDF = 12
+FLAGSHIP_ZONE_CODES = {"930209", "930506", "932107"}  # Mghira III, Soliman, Sbikha
 OCR_DPI = 150
+
+TOC_LINE_RE = re.compile(r"\.{4,}\s*\d+\s*$", flags=re.M)
+
+
+def _is_toc_page(text: str) -> bool:
+    """Detect Table of Contents / Sommaire pages so they are excluded from normative clause extraction."""
+    if not text:
+        return False
+    low = text.lower()
+    if any(hdr in low[:300] for hdr in ("sommaire", "table des mati", "table de mati")):
+        return True
+    # Multiple dotted leader lines ending in page numbers
+    if len(TOC_LINE_RE.findall(text)) >= 4:
+        return True
+    return False
 
 ALLOWED_PATTERNS = [
     r"activit[eé]s?\s+autoris[eé]es?",
@@ -57,6 +73,8 @@ FORBIDDEN_PATTERNS = [
     r"nuisances?",
     r"dangereu(?:x|ses?)",
     r"insalubres?",
+    r"tanneries?",
+    r"huileries?",
     r"الأنشطة\s+(?:الممنوعة|المحظورة)",
 ]
 
@@ -117,19 +135,19 @@ def parse_filename(filename: str) -> dict[str, Any]:
 def extract_matching_snippets(
     pages_text: list[tuple[int, str]],
     patterns: list[str],
-    max_items: int = 12,
+    max_items: int = 30,
 ) -> list[dict[str, Any]]:
-    """Extract concise contextual snippets around regex matches with page numbers."""
+    """Extract concise contextual snippets around regex matches with page numbers (excluding TOC pages)."""
     combined = re.compile("|".join(patterns), flags=re.I)
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
 
     for page_num, text in pages_text:
-        if not text:
+        if not text or _is_toc_page(text):
             continue
         for match in combined.finditer(text):
             start = max(0, match.start() - 120)
-            end = min(len(text), match.end() + 280)
+            end = min(len(text), match.end() + 900)
             snippet = re.sub(r"\s+", " ", text[start:end]).strip()
             key = snippet[:90].lower()
             if key in seen:
@@ -141,21 +159,21 @@ def extract_matching_snippets(
     return results
 
 
-def extract_key_articles(pages_text: list[tuple[int, str]], max_articles: int = 35) -> list[dict[str, Any]]:
-    """Extract structured article headers and short excerpts with page numbers."""
+def extract_key_articles(pages_text: list[tuple[int, str]], max_articles: int = 90) -> list[dict[str, Any]]:
+    """Extract structured article headers and excerpts with page numbers (excluding TOC pages)."""
     articles: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
     for page_num, text in pages_text:
-        if not text:
+        if not text or _is_toc_page(text):
             continue
         matches = list(ARTICLE_HEADER_RE.finditer(text))
         for idx, m in enumerate(matches):
             art_id = re.sub(r"\s+", " ", m.group(1)).strip()
             title = re.sub(r"\s+", " ", m.group(2)).strip()[:140]
             body_start = m.end()
-            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else min(len(text), body_start + 500)
-            excerpt = re.sub(r"\s+", " ", text[body_start:body_end]).strip()[:420]
+            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else min(len(text), body_start + 1800)
+            excerpt = re.sub(r"\s+", " ", text[body_start:body_end]).strip()[:1800]
 
             dedup_key = f"{art_id.lower()}:{page_num}"
             if dedup_key in seen_ids:
@@ -219,19 +237,57 @@ def run_windows_ocr_batch(image_dir: Path, out_json: Path) -> dict[str, str]:
     return data if isinstance(data, dict) else {}
 
 
+def _load_ocr_cache_pages(ocr_cache_dir: Path, pdf_stem: str, page_count: int) -> list[tuple[int, str]] | None:
+    """Load pre-computed full-page OCR text from `<ocr_cache_dir>/<pdf_stem>/pages.json`."""
+    pjson = ocr_cache_dir / pdf_stem / "pages.json"
+    if not pjson.exists():
+        return None
+    try:
+        raw = json.loads(pjson.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or not raw:
+        return None
+    pages_by_num: dict[int, str] = {}
+    for k, v in raw.items():
+        m = re.search(r"(\d+)", str(k))
+        if m:
+            pages_by_num[int(m.group(1))] = str(v or "")
+    if not pages_by_num:
+        return None
+    total = max(page_count, max(pages_by_num.keys()))
+    return [(p, pages_by_num.get(p, "")) for p in range(1, total + 1)]
+
+
 def index_all_cahiers(
     cahiers_dir: Path = CAHIERS_DIR,
     db_path: Path = DB_PATH,
     output_path: Path = OUTPUT_PATH,
+    only_zone_codes: set[str] | None = None,
+    full_pages: bool = False,
+    ocr_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     pdfs = sorted(cahiers_dir.glob("*.pdf"))
     zones_lookup = load_zones_lookup(db_path)
 
-    # First pass: read native text & detect scanned PDFs
+    existing_by_file: dict[str, dict[str, Any]] = {}
+    if only_zone_codes and output_path.exists():
+        try:
+            prev = json.loads(output_path.read_text(encoding="utf-8"))
+            for item in prev.get("cahiers", []):
+                existing_by_file[item["filename"]] = item
+        except Exception:
+            pass
+
+    # First pass: read native text & detect scanned PDFs (using ocr_cache_dir if provided)
     pdf_records: list[dict[str, Any]] = []
     scanned_indices: list[int] = []
 
     for idx, pdf_path in enumerate(pdfs):
+        meta = parse_filename(pdf_path.name)
+        if only_zone_codes and meta["zone_code"] not in only_zone_codes and pdf_path.name in existing_by_file:
+            pdf_records.append({"reuse_entry": existing_by_file[pdf_path.name], "pdf_path": pdf_path})
+            continue
         pages_text: list[tuple[int, str]] = []
         page_count = 0
         error_msg: str | None = None
@@ -247,21 +303,31 @@ def index_all_cahiers(
         full_text = "\n\n".join(t for _, t in pages_text if t.strip())
         alnum_chars = len(re.findall(r"[A-Za-z0-9\u0600-\u06FF]", full_text))
         is_scanned = (error_msg is None) and (alnum_chars < 150)
-        if is_scanned:
+        ocr_processed = 0
+
+        if is_scanned and ocr_cache_dir is not None:
+            cached = _load_ocr_cache_pages(ocr_cache_dir, pdf_path.stem, page_count)
+            if cached is not None:
+                pages_text = cached
+                ocr_processed = len(cached)
+            else:
+                scanned_indices.append(idx)
+        elif is_scanned:
             scanned_indices.append(idx)
 
         pdf_records.append(
             {
                 "pdf_path": pdf_path,
+                "zone_code": meta["zone_code"],
                 "page_count": page_count,
                 "pages_text": pages_text,
                 "is_scanned": is_scanned,
                 "error": error_msg,
-                "ocr_pages_processed": 0,
+                "ocr_pages_processed": ocr_processed,
             }
         )
 
-    # Second pass: batch Windows native OCR on key pages of scanned PDFs
+    # Second pass: batch Windows native OCR on scanned PDFs (100% of pages for flagship zones or full_pages=True)
     if scanned_indices and os.name == "nt" and WIN_OCR_SCRIPT.exists():
         tmp_dir = Path(tempfile.mkdtemp(prefix="dalila_ocr_"))
         img_dir = tmp_dir / "pages"
@@ -271,7 +337,8 @@ def index_all_cahiers(
             for idx in scanned_indices:
                 rec = pdf_records[idx]
                 doc = pymupdf.open(str(rec["pdf_path"]))
-                n_pages = min(len(doc), OCR_MAX_PAGES_PER_PDF)
+                is_flagship = rec.get("zone_code") in FLAGSHIP_ZONE_CODES
+                n_pages = len(doc) if (full_pages or is_flagship) else min(len(doc), OCR_MAX_PAGES_PER_PDF)
                 for p in range(n_pages):
                     pix = doc[p].get_pixmap(dpi=OCR_DPI)
                     pix.save(str(img_dir / f"pdf{idx:02d}_p{p + 1:03d}.png"))
@@ -292,6 +359,15 @@ def index_all_cahiers(
     # Third pass: structure metadata, articles, allowed/forbidden activities
     entries: list[dict[str, Any]] = []
     for rec in pdf_records:
+        if "reuse_entry" in rec:
+            reused = dict(rec["reuse_entry"])
+            tp = int(reused.get("page_count") or 0)
+            ip = int(reused.get("ocr_pages_processed") or 0)
+            reused.setdefault("pages_indexed", ip)
+            reused.setdefault("total_pages", tp)
+            reused.setdefault("coverage_pct", round((ip / tp) * 100.0, 1) if tp else 0.0)
+            entries.append(reused)
+            continue
         pdf_path: Path = rec["pdf_path"]
         meta = parse_filename(pdf_path.name)
         zone_code = meta["zone_code"]
@@ -322,14 +398,21 @@ def index_all_cahiers(
 
         zone_name_fr = (db_zone or {}).get("zone_libelle_francais") or meta["slug_name"]
         zone_name_ar = (db_zone or {}).get("zone_libelle_arabe") or ""
+        total_pages = int(rec["page_count"] or 0)
+        pages_indexed = int(rec["ocr_pages_processed"] if rec["is_scanned"] else total_pages)
+        coverage_pct = round((pages_indexed / total_pages) * 100.0, 1) if total_pages else 0.0
 
         entries.append(
             {
                 "filename": pdf_path.name,
                 "relative_path": f"data/cahier_charges/{pdf_path.name}",
+                "source_sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
                 "file_size_bytes": pdf_path.stat().st_size,
-                "page_count": rec["page_count"],
-                "ocr_pages_processed": rec["ocr_pages_processed"],
+                "page_count": total_pages,
+                "total_pages": total_pages,
+                "ocr_pages_processed": pages_indexed,
+                "pages_indexed": pages_indexed,
+                "coverage_pct": coverage_pct,
                 "zone_code": zone_code,
                 "zone_code_db": str(db_zone["code_zone"]) if db_zone else None,
                 "zone_name": zone_name_fr,
@@ -371,7 +454,24 @@ def index_all_cahiers(
 
 
 if __name__ == "__main__":
-    result = index_all_cahiers()
+    import sys
+
+    argv = sys.argv[1:]
+    ocr_cache: Path | None = None
+    if "--ocr-cache" in argv:
+        idx_c = argv.index("--ocr-cache")
+        if idx_c + 1 < len(argv):
+            ocr_cache = Path(argv[idx_c + 1])
+
+    args = set(argv)
+    if ocr_cache is not None:
+        result = index_all_cahiers(full_pages=True, ocr_cache_dir=ocr_cache)
+    elif "--flagship" in args:
+        result = index_all_cahiers(only_zone_codes=FLAGSHIP_ZONE_CODES, full_pages=True)
+    elif "--all-pages" in args:
+        result = index_all_cahiers(full_pages=True)
+    else:
+        result = index_all_cahiers()
     print(f"\nIndexed {result['total_pdfs']} PDFs -> {OUTPUT_PATH}")
     print(
         f"  Extracted (text/OCR): {result['text_or_ocr_extracted_count']} | "
@@ -382,7 +482,7 @@ if __name__ == "__main__":
     for item in result["cahiers"]:
         print(
             f"  [{item['zone_code'] or 'N/A':>7}] {item['zone_name']:<30} | "
-            f"{item['page_count']:>2}p | {item['extraction_status']:<14} | "
+            f"{item.get('pages_indexed', item['ocr_pages_processed']):>2}/{item['page_count']:>2}p | {item['extraction_status']:<14} | "
             f"chars={item['extracted_char_count']:>5} | "
             f"art={len(item['key_articles']):>2}, allow={len(item['allowed_activities']):>2}, "
             f"forbid={len(item['forbidden_activities']):>2}"

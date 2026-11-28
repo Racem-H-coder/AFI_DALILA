@@ -48,19 +48,30 @@ class Settings(BaseSettings):
     # Voice settings (local-first faster-whisper + edge-tts)
     stt_provider: str = "faster_whisper"
     whisper_model: str = "small"
+    whisper_model_tn: str = ""
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
     tts_provider: str = "edge_tts"
+
+    # Database backend (sqlite | mariadb — BNF11 compatibility with AFI MariaDB 10.11)
+    db_backend: str = "sqlite"
+    mariadb_host: str = "127.0.0.1"
+    mariadb_port: int = 3306
+    mariadb_user: str = "afi"
+    mariadb_password: str = ""
+    mariadb_database: str = "dbzimetier"
 
     # Data paths
     afi_db_path: str = "data/afi.db"
     ontology_path: str = "data/dalila_ontology.ttl"
     zone_cahiers_index_path: str = "data/zone_cahiers_index.json"
+    derja_lexicon_path: str = "data/derja_lexicon.json"
 
-    # Server
+    # Server & Staff Auth (AFI Admin Token — fail-closed if unset)
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    afi_admin_token: str = ""
 
     @property
     def db_file(self) -> Path:
@@ -75,6 +86,11 @@ class Settings(BaseSettings):
     @property
     def cahiers_index_file(self) -> Path:
         p = Path(self.zone_cahiers_index_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
+
+    @property
+    def derja_lexicon_file(self) -> Path:
+        p = Path(self.derja_lexicon_path)
         return p if p.is_absolute() else PROJECT_ROOT / p
 
     @property

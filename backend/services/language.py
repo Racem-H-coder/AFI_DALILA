@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from backend.services.derja import normalize_tunisian_query, transliterate_arabizi_to_arabic
+
 ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 # Arabizi digit-in-word pattern (e.g., n7eb, 7achti, 3andi, 9at3a, 9addeh, 5edma)
@@ -23,14 +25,17 @@ TUNISIAN_ARABIZI_MARKERS = {
     "fammech", "famech", "9addeh", "9adech", "kadeh", "chnowa", "chnoua", "chnia", "behi",
     "brabbi", "y3aychek", "ya3tik", "mte3", "mta3", "mta", "9at3a", "gat3a", "ardh", "blasa",
     "sfe9es", "tounes", "khedma", "5edma", "nechri", "machrou3", "ma3mel", "9rib", "banka",
-    "9ardh", "awra9", "doussi", "chahada", "aslema", "aaslema", "marhba", "3aslema", "sbeh",
-    "nlawaj", "nlawej", "f", "fi",
+    "9ardh", "awra9", "doussi", "chahada", "chahad", "aslema", "aaslema", "marhba", "3aslema", "sbeh",
+    "nlawaj", "nlawej", "flous", "melyoun", "malyoun", "min7", "min7a", "krid", "kridi", "soum",
+    "kifech", "kifesh", "ta3mel", "enty", "a5ess", "sghir",
+    "ansa", "9olli", "lkol", "f", "fi",
 }
 
 TUNISIAN_ARABIC_MARKERS = {
     "فماش", "فما", "برشا", "شنوة", "شني", "شنية", "نحب", "حاجتي", "عندي", "وين", "قداش",
     "باهي", "بربي", "يعيشك", "متاع", "تاع", "بلاصة", "نلوج", "نشري", "قريب", "عسلامة",
     "كيفاش", "علاش", "توا", "برشة", "مانيش", "مافماش", "هكا", "هكة", "زادة",
+    "شكون", "يعاونني", "يعاوني", "نلقى", "نبدأ",
 }
 
 STANDARD_ARABIC_MARKERS = {
@@ -39,10 +44,14 @@ STANDARD_ARABIC_MARKERS = {
 }
 
 ENGLISH_MARKERS = {
-    "the", "need", "want", "looking", "industrial", "plot", "land", "zone", "near", "port",
-    "airport", "highway", "price", "subsidy", "incentive", "bank", "loan", "mortgage", "how",
-    "what", "where", "which", "please", "project", "factory", "available", "compare", "cost",
-    "with", "for", "from", "can", "could", "would", "buy", "purchase", "certificate", "copy",
+    "the", "need", "want", "looking", "help", "me", "invest", "business", "hello", "hi",
+    "thanks", "thank", "goodbye", "bye", "cheapest", "cheap", "foreign", "difficult", "investor", "tunisia",
+    "property", "workshop", "warehouse", "space", "build", "food", "sqm", "subsidies",
+    "mortg", "auct", "subsi", "indus",
+    "industrial", "plot", "land", "zone", "near", "port", "airport", "highway", "price",
+    "subsidy", "incentive", "bank", "loan", "mortgage", "how", "what", "where", "which",
+    "please", "project", "factory", "available", "compare", "cost", "with", "for", "from",
+    "can", "could", "would", "buy", "purchase", "certificate", "copy",
 }
 
 FRENCH_MARKERS = {
@@ -175,6 +184,22 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
             "confidence": 1.0,
         }
 
+    # Case 0: Consult fast (< 2 ms) Tunisian Derja normalizer & lexicon bridge
+    derja_info = normalize_tunisian_query(raw)
+    if derja_info["is_tunisian"]:
+        if ar_chars > lat_chars:
+            script = "arabic"
+        else:
+            script = "arabizi"
+        return {
+            "lang": "tn",
+            "script": script,
+            "rtl": script == "arabic",
+            "confidence": max(0.88, float(derja_info["confidence"])),
+            "canonical_fr_ar": derja_info["canonical_fr_ar"],
+            "matched_derja_terms": derja_info["matched_derja_terms"],
+        }
+
     # Case 1: Primarily Arabic script -> distinguish Tunisian Arabic (tn) vs Standard Arabic (ar)
     if ar_chars > 0 and ar_chars >= lat_chars:
         tokens = set(re.findall(r"[\u0600-\u06FF]+", raw))
@@ -189,19 +214,28 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
     words = re.findall(r"[a-z0-9']+", lower)
     word_set = set(words)
 
+    en_hits = sum(1 for w in words if w in ENGLISH_MARKERS)
+    fr_hits = sum(1 for w in words if w in FRENCH_MARKERS)
+
     # Check Arabizi digit-words (excluding surface/metric tokens like 3000m2, m2, 85%, a1, 50dt)
     arabizi_digit_words = [
         w for w in ARABIZI_WORD_RE.findall(lower)
         if not re.match(r"^(?:\d+m2|m2|a\d|gp\d|rn\d|\d+dt|\d+km|\d+k)$", w)
     ]
-    tn_lex_hits = sum(1 for w in word_set if w in TUNISIAN_ARABIZI_MARKERS and len(w) >= 2)
+    tn_lex_hits = sum(
+        1 for w in word_set
+        if w in TUNISIAN_ARABIZI_MARKERS and len(w) >= 2 and not (w == "win" and en_hits >= 2 and not arabizi_digit_words)
+    )
     # Single-letter 'f' only counts if paired with another Tunisian cue or city
-    if arabizi_digit_words or tn_lex_hits >= 2 or (tn_lex_hits == 1 and any(w in word_set for w in ("n7eb", "7achti", "3andi", "barcha", "chnowa", "9addeh", "fammech", "9at3a", "gat3a", "brabbi", "nlawej", "win"))):
+    if arabizi_digit_words or tn_lex_hits >= 2 or (
+        tn_lex_hits == 1 and any(
+            w in word_set and not (w == "win" and en_hits >= 2)
+            for w in ("n7eb", "7achti", "3andi", "barcha", "chnowa", "chnoua", "9addeh", "fama", "famma", "fammech", "9at3a", "gat3a", "brabbi", "nlawej", "win", "marhba", "kifech", "kifesh", "a5ess", "enty")
+        )
+    ):
         conf = 0.95 if arabizi_digit_words else 0.88
         return {"lang": "tn", "script": "arabizi", "rtl": False, "confidence": conf}
 
-    en_hits = sum(1 for w in words if w in ENGLISH_MARKERS)
-    fr_hits = sum(1 for w in words if w in FRENCH_MARKERS)
     # French accents are strong cues for French
     if re.search(r"[éèêëàâçîïôùûüœ]", lower):
         fr_hits += 2
@@ -213,64 +247,8 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
 
 
 def arabizi_to_arabic(text: str) -> str:
-    """Convert Tunisian Arabizi text to readable Arabic script for natural Tunisian TTS."""
+    """Convert Tunisian Arabizi text to readable Arabic script for natural Tunisian TTS (ar-TN-ReemNeural)."""
     if not text:
         return ""
     cleaned = strip_interactive_tags(text)
-    tokens = re.split(r"(\s+|[.,!?;:()\-/]+)", cleaned)
-    out: list[str] = []
-
-    char_map = {
-        "3": "ع",
-        "7": "ح",
-        "9": "ق",
-        "5": "خ",
-        "2": "أ",
-        "8": "غ",
-        "a": "ا",
-        "b": "ب",
-        "c": "ك",
-        "d": "د",
-        "e": "ي",
-        "f": "ف",
-        "g": "ق",
-        "h": "ه",
-        "i": "ي",
-        "j": "ج",
-        "k": "ك",
-        "l": "ل",
-        "m": "م",
-        "n": "ن",
-        "o": "و",
-        "p": "ب",
-        "q": "ق",
-        "r": "ر",
-        "s": "س",
-        "t": "ت",
-        "u": "و",
-        "v": "ف",
-        "w": "و",
-        "x": "كس",
-        "y": "ي",
-        "z": "ز",
-    }
-
-    for tok in tokens:
-        if not tok or tok.isspace() or re.match(r"^[.,!?;:()\-/]+$", tok):
-            out.append(tok)
-            continue
-        if ARABIC_CHAR_RE.search(tok) or tok.isdigit():
-            out.append(tok)
-            continue
-        low = tok.lower()
-        if low in ARABIZI_LEXICON:
-            out.append(ARABIZI_LEXICON[low])
-            continue
-        # Only transliterate words that contain Arabizi digits or look like Tunisian transliteration
-        if re.search(r"[235789]", low) and not re.match(r"^\d+[a-z0-9%]*$", low):
-            w = low.replace("ch", "ش").replace("sh", "ش").replace("kh", "خ").replace("gh", "غ").replace("th", "ث").replace("ou", "و")
-            out.append("".join(char_map.get(ch, ch) for ch in w))
-        else:
-            out.append(tok)
-
-    return re.sub(r"\s+", " ", "".join(out)).strip()
+    return transliterate_arabizi_to_arabic(cleaned)

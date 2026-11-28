@@ -17,6 +17,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
+from backend.db.connection import UnifiedDBConnection, get_db_connection
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DB_PATH = PROJECT_ROOT / "data" / "afi.db"
 CAHIERS_INDEX_PATH = PROJECT_ROOT / "data" / "zone_cahiers_index.json"
@@ -43,7 +45,7 @@ GOVERNORATES: dict[int, dict[str, Any]] = {
     17: {"fr": "Nabeul", "ar": "نابل", "aliases": ["nabeul", "cap bon", "نابل"]},
     18: {"fr": "Sidi Bouzid", "ar": "سيدي بوزيد", "aliases": ["sidi bouzid", "sidibouzid", "سيدي بوزيد"]},
     19: {"fr": "Siliana", "ar": "سليانة", "aliases": ["siliana", "سليانة"]},
-    20: {"fr": "Sfax", "ar": "صفاقس", "aliases": ["sfax", "صفاقس", "sfe9es"]},
+    20: {"fr": "Sfax", "ar": "صفاقس", "aliases": ["sfax", "صفاقس", "سفقس", "sfe9es", "sfks"]},
     21: {"fr": "Sousse", "ar": "سوسة", "aliases": ["sousse", "سوسة", "soussa"]},
     22: {"fr": "Tataouine", "ar": "تطاوين", "aliases": ["tataouine", "تطاوين"]},
     23: {"fr": "Tozeur", "ar": "توزر", "aliases": ["tozeur", "touzeur", "توزر"]},
@@ -110,7 +112,7 @@ AFI_SERVICES_CATALOG: dict[str, dict[str, Any]] = {
         "submission_location": "Siège de l'AFI / lieu indiqué dans l'avis de vente aux enchères publiques",
         "source_url": "https://www.afi.nat.tn",
         "keywords": [
-            "enchere", "encheres", "vente aux encheres", "auction", "adjudication",
+            "enchere", "encheres", "ench", "auct", "vente aux encheres", "auction", "adjudication",
             "مزاد", "البيع بالمزاد", "mazed", "versteigerung", "acik artirma",
         ],
     },
@@ -134,8 +136,9 @@ AFI_SERVICES_CATALOG: dict[str, dict[str, Any]] = {
         "submission_location": "Demande écrite adressée au PDG de l'AFI (siège de l'AFI, Montplaisir, Tunis)",
         "source_url": "https://www.afi.nat.tn",
         "keywords": [
-            "hypotheque", "insertion d'hypotheque", "pret", "banque", "bancaire", "credit",
-            "bank loan", "mortgage", "loan", "رهن", "قرض", "بنك", "banka", "9ardh", "kredi", "hypothek",
+            "hypotheque", "insertion d'hypotheque", "hypotek", "pret", "banque", "bancaire", "credit",
+            "krid", "kridi", "bank loan", "mortgage", "mortg", "loan",
+            "رهن", "قرض", "بنك", "banka", "9ardh", "kredi", "hypothek",
         ],
     },
     "mainlevee": {
@@ -146,8 +149,8 @@ AFI_SERVICES_CATALOG: dict[str, dict[str, Any]] = {
         "submission_location": "Demande écrite adressée au PDG de l'AFI (siège de l'AFI, Montplaisir, Tunis)",
         "source_url": "https://www.afi.nat.tn",
         "keywords": [
-            "mainlevee", "main levee", "lever hypotheque", "release", "lift mortgage",
-            "رفع اليد", "شهادة رفع اليد", "raf3 el yad", "loeschung", "fekki",
+            "mainlevee", "main levee", "mainlev", "lever hypotheque", "release", "lift mortgage",
+            "رفع اليد", "رفع يد", "شهادة رفع اليد", "raf3 el yad", "loeschung", "fekki",
         ],
     },
     "contrat_final": {
@@ -192,8 +195,11 @@ AFI_SERVICES_CATALOG: dict[str, dict[str, Any]] = {
 AMBIGUOUS_SERVICE_TRIGGERS: dict[str, list[str]] = {
     "attestation": ["situation_fonciere", "hypotheque", "mainlevee"],
     "certificat": ["situation_fonciere", "hypotheque", "mainlevee"],
+    "chahad": ["situation_fonciere", "hypotheque", "mainlevee"],
+    "chahada": ["situation_fonciere", "hypotheque", "mainlevee"],
     "شهاده": ["situation_fonciere", "hypotheque", "mainlevee"],
     "papier": ["situation_fonciere", "hypotheque", "mainlevee", "copie_conforme", "contrat_final"],
+    "papi": ["situation_fonciere", "hypotheque", "mainlevee", "copie_conforme", "contrat_final"],
     "document": ["situation_fonciere", "hypotheque", "mainlevee", "copie_conforme", "contrat_final"],
     "ورقه": ["situation_fonciere", "hypotheque", "mainlevee", "copie_conforme"],
     "contrat": ["contrat_final", "copie_conforme", "acquisition", "leasing"],
@@ -269,10 +275,8 @@ def _normalize(text: str | None) -> str:
     return s
 
 
-def _get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    return conn
+def _get_conn() -> UnifiedDBConnection:
+    return get_db_connection(db_path=DB_PATH)
 
 
 @lru_cache(maxsize=1)
@@ -343,8 +347,18 @@ def _lot_status_label(lot: sqlite3.Row) -> str:
     return "reserve"
 
 
+NON_INDUSTRIAL_LOT_NUMS = {"XX", "V", "CV", "EV", "VOIRIE", "ROUTE", "PARKING", "PKG", "ESPACE VERT"}
+
+
 def _is_lot_available(lot: sqlite3.Row) -> bool:
-    """Strictly available industrial lot for acquisition or auction (excludes CV/equipment LOT_ETAT=7)."""
+    """Strictly available industrial lot for acquisition or auction.
+    Excludes non-industrial master/infrastructure parcels (XX, V=Voirie, CV=Centre de Vie, EV).
+    """
+    lot_num_raw = str(lot["LOT_NUM"] or "")
+    # Strip Arabic diacritics/tatweel and whitespace
+    lot_num_clean = re.sub(r"[\u064B-\u065F\u0670\u0640\s]+", "", lot_num_raw).upper()
+    if lot_num_clean in NON_INDUSTRIAL_LOT_NUMS:
+        return False
     status = _lot_status_label(lot)
     return status in ("disponible", "enchere")
 
@@ -472,6 +486,24 @@ def _sanitize_sector_label(raw_project: str) -> str:
 # =====================================================================
 # 1. search_lots
 # =====================================================================
+def _zone_exact_match_rank(zone: sqlite3.Row, zone_name: Optional[str]) -> int:
+    """Return 2 for exact Roman/Arabic numbered zone match (e.g. 'Mghira 3' -> 'MGHIRA III'),
+    1 for substring match, 0 otherwise.
+    """
+    if not zone_name:
+        return 0
+    q = _normalize(zone_name)
+    fr = _normalize(zone["zone_libelle_francais"])
+    ar = _normalize(zone["zone_libelle_arabe"])
+    q_rom = re.sub(r"\b3\b", "iii", re.sub(r"\b2\b", "ii", re.sub(r"\b1\b", "i", re.sub(r"\b5\b", "v", q))))
+    q_num = re.sub(r"\biii\b", "3", re.sub(r"\bii\b", "2", re.sub(r"\bi\b", "1", q)))
+    if q == fr or q == ar or q_rom == fr or q_num == fr or q_num == ar:
+        return 2
+    if q_rom in fr or q_num in ar:
+        return 1
+    return 0
+
+
 def search_lots(
     governorate: Optional[str] = None,
     zone_name: Optional[str] = None,
@@ -482,12 +514,14 @@ def search_lots(
     near_commodity: Optional[str] = None,
     dev_regional_only: bool = False,
     enchere_only: bool = False,
+    exclude_governorate: Optional[str] = None,
     limit: int = 10,
     include_hidden: bool = False,
+    sort_by: str = "default",
 ) -> dict[str, Any]:
     """Search industrial zones and available lots strictly from data/afi.db.
-    Supports total_budget_dt filtering, enchere lots awareness, zone_indicateurs (emplois_directs),
-    and prioritizes publicly visible zones (zone_show = 1) by default.
+    Supports total_budget_dt filtering, exclude_governorate negation, enchere lots awareness,
+    zone_indicateurs (emplois_directs), and exact numbered zone ranking ('Mghira 3' -> MGHIRA III).
     """
     conn = _get_conn()
     try:
@@ -506,6 +540,12 @@ def search_lots(
             placeholders = ",".join("?" for _ in gouv_ids)
             base_sql += f" AND gouv_id IN ({placeholders})"
             base_params.extend(gouv_ids)
+
+        excl_ids = _resolve_governorate_ids(exclude_governorate)
+        if excl_ids:
+            placeholders = ",".join("?" for _ in excl_ids)
+            base_sql += f" AND gouv_id NOT IN ({placeholders})"
+            base_params.extend(excl_ids)
 
         if dev_regional_only:
             base_sql += " AND zone_devReg = 1"
@@ -587,12 +627,22 @@ def search_lots(
                         if prix_m2 is None or surf <= 0 or (surf * prix_m2) > float(total_budget_dt):
                             continue
                     lot_cost = round(surf * prix_m2, 2) if (prix_m2 and surf > 0) else None
+                    # R16: Explicitly tag exact vs approximate/oversized plot fit
+                    fit_label = "exact"
+                    if min_surface is not None and surf > 0:
+                        if surf < float(min_surface) * 0.95:
+                            fit_label = "undersized"
+                        elif max_surface is not None and surf > float(max_surface):
+                            fit_label = "oversized"
+                        elif max_surface is None and surf > float(min_surface) * 3.0:
+                            fit_label = "oversized"
                     matching_lots.append(
                         {
                             "lot_num": l["LOT_NUM"],
                             "surface_m2": round(surf, 1),
                             "lot_status": _lot_status_label(l),
                             "estimated_cost_dt": lot_cost,
+                            "match_fit": fit_label,
                         }
                     )
 
@@ -672,6 +722,7 @@ def search_lots(
                         "nearby_services_sample": services[:5],
                         "has_cahier_des_charges": cahier is not None,
                         "cahier_pdf": cahier["filename"] if cahier else None,
+                        "_name_rank": _zone_exact_match_rank(z, zone_name),
                         "_sort_dist": matched_commodity_distance if matched_commodity_distance is not None else 999999.0,
                     }
                 )
@@ -686,17 +737,32 @@ def search_lots(
         else:
             results = _evaluate_zones(all_candidate_zones)
 
-        results.sort(
-            key=lambda x: (
-                -x["zone_show"],
-                x["_sort_dist"],
-                -(1 if x["matching_lots_count"] > 0 else 0),
-                -x["available_lots_count"],
-                x["prix_m2_dt"] if (x["prix_m2_dt"] or 0) > 0 else 999999,
+        if sort_by == "price_asc":
+            # R14: Global cheapest ranking over the ENTIRE eligible candidate set BEFORE limiting!
+            # Priced zones with available lots first (sorted by prix_m2_dt ASC), unknown-price zones last.
+            results.sort(
+                key=lambda x: (
+                    0 if (x["prix_m2_dt"] is not None and float(x["prix_m2_dt"]) > 0 and x["available_lots_count"] > 0) else (1 if (x["prix_m2_dt"] is not None and float(x["prix_m2_dt"]) > 0) else 2),
+                    float(x["prix_m2_dt"]) if (x["prix_m2_dt"] is not None and float(x["prix_m2_dt"]) > 0) else 999999.0,
+                    -x["zone_show"],
+                    -x["available_lots_count"],
+                    x["_sort_dist"],
+                )
             )
-        )
+        else:
+            results.sort(
+                key=lambda x: (
+                    -x["_name_rank"],
+                    -x["zone_show"],
+                    x["_sort_dist"],
+                    -(1 if x["matching_lots_count"] > 0 else 0),
+                    -x["available_lots_count"],
+                    x["prix_m2_dt"] if (x["prix_m2_dt"] or 0) > 0 else 999999,
+                )
+            )
         for r in results:
             r.pop("_sort_dist", None)
+            r.pop("_name_rank", None)
 
         return {
             "source": "data/afi.db",
@@ -862,7 +928,7 @@ def check_zone_activity_and_neighbors(
         act_tokens = [t for t in q_act.split() if len(t) >= 3]
         queried_sector = _sanitize_sector_label(activity_keyword)
 
-        # 1. Cahier des Charges assessment
+        # 1. Cahier des Charges assessment (strictly evidence-based: NEVER default to 'confirmer' without operative rule!)
         if cahier:
             matched_forbidden = [
                 s
@@ -879,23 +945,61 @@ def check_zone_activity_and_neighbors(
                 for a in cahier.get("key_articles", [])
                 if any(t in _normalize(a.get("title", "") + " " + a.get("excerpt", "")) for t in act_tokens)
             ]
+            # Promote operative articles mentioning prohibitions/nuisances for the queried activity
+            prohibition_cues = ("interdit", "prohib", "exclus", "nuisance", "polluant", "dangereu", "insalubr", "tannerie", "huilerie")
+            for art in matched_articles:
+                art_norm = _normalize(f"{art.get('title', '')} {art.get('excerpt', '')}")
+                if any(pc in art_norm for pc in prohibition_cues):
+                    matched_forbidden.append(
+                        {
+                            "page": art.get("page"),
+                            "article": art.get("article"),
+                            "excerpt": f"{art.get('article', '')} — {art.get('title', '')} {art.get('excerpt', '')}".strip(),
+                        }
+                    )
 
+            # Specifically surface conditional environmental review articles (e.g. Mghira III Art. 43 p. 21 ANPE)
             is_polluting_query = any(pk in q_act for pk in POLLUTING_KEYWORDS)
-            if matched_forbidden or (is_polluting_query and cahier.get("forbidden_activities")):
+            matched_conditional_articles = [
+                a
+                for a in cahier.get("key_articles", [])
+                if ("sous conditions" in _normalize(a.get("title", "")) or "environnement" in _normalize(a.get("excerpt", "")) or "anpe" in _normalize(a.get("excerpt", "")))
+            ]
+            # Prioritize exact main conditional article (e.g. 'Article 43' before subzone 'Article A 43')
+            matched_conditional_articles.sort(
+                key=lambda a: (
+                    0 if re.match(r"^article\s*43\b", _normalize(a.get("article", ""))) else 1,
+                    0 if "sous conditions" in _normalize(a.get("title", "")) else 1,
+                    int(a.get("page") or 999),
+                )
+            )
+
+            if matched_forbidden:
+                compat_status = "potentially_restricted"
+            elif is_polluting_query and matched_conditional_articles:
+                compat_status = "conditionally_permitted_anpe"
+            elif is_polluting_query and cahier.get("forbidden_activities"):
                 compat_status = "potentially_restricted"
             elif matched_allowed:
                 compat_status = "explicitly_referenced_allowed"
             else:
                 compat_status = "cahier_indexed_verify_articles"
 
+            total_p = int(cahier.get("total_pages") or cahier.get("page_count") or 0)
+            indexed_p = int(cahier.get("pages_indexed") or cahier.get("ocr_pages_processed") or 0)
+
             cahier_assessment: dict[str, Any] = {
                 "cahier_available": True,
                 "pdf_filename": cahier["filename"],
                 "pdf_path": cahier["relative_path"],
                 "extraction_status": cahier["extraction_status"],
+                "pages_indexed": indexed_p,
+                "total_pages": total_p,
+                "coverage_pct": cahier.get("coverage_pct", round((indexed_p / total_p) * 100.0, 1) if total_p else 0.0),
                 "compatibility_status": compat_status,
                 "matched_allowed_clauses": matched_allowed[:5],
                 "matched_forbidden_clauses": (matched_forbidden or cahier.get("forbidden_activities", [])[:3])[:5],
+                "matched_conditional_articles": matched_conditional_articles[:3],
                 "matched_articles": matched_articles[:5],
                 "sample_zone_articles": cahier.get("key_articles", [])[:5],
                 "urban_rules": cahier.get("urban_rules", {}),
@@ -904,7 +1008,7 @@ def check_zone_activity_and_neighbors(
             cahier_assessment = {
                 "cahier_available": False,
                 "compatibility_status": "no_cahier_pdf_indexed",
-                "note_fr": "Aucun cahier des charges PDF spécifique n'est indexé pour cette zone ; se référer au règlement général AFI et à la direction régionale.",
+                "note_fr": "Aucun cahier des charges PDF spécifique n'est indexé pour cette zone ; vérification obligatoire auprès de l'AFI avant toute confirmation.",
             }
 
         # 2. Neighboring lots' sectors — STRICTLY sanitized to generic sector labels ONLY
@@ -951,13 +1055,18 @@ def check_zone_activity_and_neighbors(
                 f"Synergie potentielle : {sector_counts[queried_sector]} lot(s) voisin(s) relèvent déjà du secteur « {queried_sector} »."
             )
 
-        # Explicit DALILA.pptx Slide 8 recommendation action: confirmer / deconseiller / proposer_autre_lot
-        if cahier_assessment.get("compatibility_status") == "potentially_restricted":
+        # Safe recommendation action: NEVER return 'confirmer' when cahier is missing or operative rule not evidenced!
+        compat_st = cahier_assessment.get("compatibility_status")
+        if compat_st == "potentially_restricted":
             recommendation_action = "deconseiller"
+        elif compat_st == "conditionally_permitted_anpe":
+            recommendation_action = "conditionnel"
         elif (is_query_chem and has_agro_neighbors) or (is_query_agro and has_chem_neighbors):
             recommendation_action = "proposer_autre_lot"
-        else:
+        elif compat_st == "explicitly_referenced_allowed":
             recommendation_action = "confirmer"
+        else:
+            recommendation_action = "needs_verification"
 
         return {
             "found": True,
@@ -972,6 +1081,9 @@ def check_zone_activity_and_neighbors(
             "recommendation_action": recommendation_action,
             "cahier_des_charges": cahier_assessment,
             "neighboring_sectors_summary": {
+                "scope": "zone_wide_sector_context",
+                "scope_note_fr": "Contexte sectoriel à l'échelle de toute la zone industrielle (la contiguïté géométrique exacte parcelle-à-parcelle n'est pas disponible dans la base publique).",
+                "scope_note_en": "Zone-wide industrial sector breakdown (exact adjacent parcel geometry is not available in the public dataset).",
                 "documented_neighbor_lots_count": len(neighbor_rows),
                 "distinct_sectors_count": len(sector_counts),
                 "sectors": top_neighbor_sectors,
@@ -1009,6 +1121,9 @@ def search_knowledge_and_sources(
         ).fetchall()
         scored_k: list[tuple[int, dict[str, Any]]] = []
         for r in k_rows:
+            # R09: Quarantine inconsistent legacy contact row 3 (+216 260 124 71); row 26 (+216 71 124 260) is canonical
+            if r["id"] == 3:
+                continue
             if lang and r["lang"] not in (lang, "toutes", None, ""):
                 continue
             hay = _normalize(f"{r['question']} {r['mots_cles'] or ''} {r['reponse']}")

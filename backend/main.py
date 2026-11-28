@@ -1,14 +1,21 @@
 """Dalila — Agentic AI Investor Advisor API (AFI Tunisie)."""
 
+from __future__ import annotations
+
+from email.parser import BytesParser
+from email.policy import default as email_default_policy
+import hmac
+import math
 import sqlite3
 from typing import Any, Optional
+
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from backend.config import LANGUAGE_REGISTRY, settings
+from backend.config import LANGUAGE_REGISTRY, PROJECT_ROOT, settings
 from backend.db.queries import compare_zones
 from backend.services.agent import handle_chat
 from backend.services.learning import (
@@ -21,12 +28,12 @@ from backend.services.learning import (
 from backend.services.ontology import PRESET_SPARQL_QUERIES, get_ontology
 from backend.services.pdf_gen import generate_predossier_pdf
 from backend.services.sources import add_source, list_sources, refresh_source
-from backend.services.voice import synthesize_speech, transcribe_audio
+from backend.services.voice import MAX_AUDIO_UPLOAD_BYTES, synthesize_speech, transcribe_audio
 
 app = FastAPI(
     title="Dalila — AFI Investor Advisor API",
     description="Agentic AI assistant for Tunisia's Agence Foncière Industrielle (AFI).",
-    version="0.3.0",
+    version="0.4.0",
 )
 
 _DEFAULT_CORS = [
@@ -46,12 +53,71 @@ app.add_middleware(
     expose_headers=["Content-Disposition", "X-Voice", "X-Latency-Ms", "X-Provider"],
 )
 
+_VALID_CHAT_LANGS = {"auto", "fr", "en", "ar", "tn"}
 
+
+# =====================================================================
+# Staff Authentication Dependency (Fail-Closed — Cahier VI.4, BF21, BNF15)
+# =====================================================================
+async def require_afi_admin(
+    x_afi_admin_token: Optional[str] = Header(default=None, alias="X-AFI-Admin-Token"),
+) -> str:
+    """Protect staff-only endpoints via X-AFI-Admin-Token verified against AFI_ADMIN_TOKEN in .env.
+    Fail-closed (503) if AFI_ADMIN_TOKEN is unconfigured; 401 if missing; 403 if invalid.
+    Never trusts any role field in request JSON.
+    """
+    expected = (settings.afi_admin_token or "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="Staff authentication is not configured on this server (AFI_ADMIN_TOKEN unset).",
+        )
+    if not x_afi_admin_token or not x_afi_admin_token.strip():
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required: missing X-AFI-Admin-Token header.",
+        )
+    if not hmac.compare_digest(x_afi_admin_token.strip(), expected):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: invalid X-AFI-Admin-Token.",
+        )
+    return "afi_staff"
+
+
+# =====================================================================
+# Strict Pydantic Request Schemas (Cahier IV.1 F01, BNF4, BF11)
+# =====================================================================
 class ChatRequest(BaseModel):
-    message: str = Field(..., description="Visitor message in tn, ar, fr, or en (extensible to 8 languages)")
-    history: list[dict[str, Any]] = Field(default_factory=list)
-    lang: Optional[str] = Field(default="auto", description="Language code or 'auto'")
+    message: str = Field(..., max_length=500, description="Visitor message (max 500 chars; empty/whitespace allowed)")
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    lang: Optional[str] = Field(default="auto", description="Language code: auto, fr, en, ar, tn")
     contexte: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("lang")
+    @classmethod
+    def validate_lang(cls, v: Optional[str]) -> str:
+        norm = (v or "auto").strip().lower()
+        if norm not in _VALID_CHAT_LANGS:
+            raise ValueError(f"Unsupported lang '{v}'. Allowed values: {sorted(_VALID_CHAT_LANGS)}")
+        return norm
+
+    @field_validator("contexte")
+    @classmethod
+    def validate_contexte(cls, v: dict[str, Any]) -> dict[str, Any]:
+        for key in ("surface_m2", "surface"):
+            if key in v and v[key] is not None:
+                val = v[key]
+                if isinstance(val, bool):
+                    raise ValueError(f"contexte.{key} must be a finite positive number.")
+                try:
+                    num = float(val)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"contexte.{key} must be a finite positive number.") from exc
+                if not math.isfinite(num) or num <= 0 or num > 10_000_000:
+                    raise ValueError(f"contexte.{key} must be a finite positive number <= 10,000,000.")
+                v[key] = num
+        return v
 
 
 class SparqlRequest(BaseModel):
@@ -69,12 +135,21 @@ class TtsRequest(BaseModel):
 
 
 class DossierPdfRequest(BaseModel):
-    investor_project: str = Field(default="Projet industriel")
+    investor_project: str = Field(default="Projet industriel", max_length=300)
     surface_m2: Optional[float] = None
-    governorate: Optional[str] = None
-    zones: Optional[list[dict[str, Any]]] = None
-    zone_codes: Optional[list[int]] = None
-    notes: Optional[str] = None
+    governorate: Optional[str] = Field(default=None, max_length=120)
+    zone_codes: Optional[list[int]] = Field(default=None, max_length=10)
+    zone_ids: Optional[list[int]] = Field(default=None, max_length=10)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("surface_m2")
+    @classmethod
+    def validate_surface_m2(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not math.isfinite(float(v)) or float(v) <= 0 or float(v) > 10_000_000:
+            raise ValueError("surface_m2 must be a finite positive number <= 10,000,000.")
+        return float(v)
 
 
 class FeedbackRequest(BaseModel):
@@ -192,13 +267,36 @@ async def carte_chatbot(req: ChatRequest) -> dict[str, Any]:
 # Phase 3: Local-First Voice Microservice (STT faster-whisper + TTS edge-tts)
 # =====================================================================
 @app.post("/api/voice/stt")
-async def voice_stt(
-    audio: UploadFile = File(...),
-    lang: Optional[str] = Form(default=None),
-) -> dict[str, Any]:
-    """Transcribe audio locally via faster-whisper and immediately delete temp audio (BNF8)."""
-    audio_bytes = await audio.read()
-    return transcribe_audio(audio_bytes, filename=audio.filename or "audio.webm", lang_hint=lang)
+async def voice_stt(request: Request) -> dict[str, Any]:
+    """Transcribe audio locally via faster-whisper strictly in memory (BNF8: 0 bytes written to disk)."""
+    content_type = request.headers.get("content-type", "")
+    hard_cap = MAX_AUDIO_UPLOAD_BYTES + 262_144  # 15 MB audio + multipart header headroom
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > hard_cap:
+            return transcribe_audio(b"0" * (MAX_AUDIO_UPLOAD_BYTES + 1), filename="audio.webm", lang_hint=None)
+
+    audio_bytes = b""
+    filename = "audio.webm"
+    lang_hint: Optional[str] = None
+
+    if "multipart/form-data" in content_type.lower():
+        raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + bytes(buf)
+        parsed = BytesParser(policy=email_default_policy).parsebytes(raw_msg)
+        for part in parsed.iter_parts():
+            disp_name = part.get_param("name", header="content-disposition")
+            if disp_name == "audio":
+                audio_bytes = part.get_payload(decode=True) or b""
+                filename = part.get_filename() or "audio.webm"
+            elif disp_name in ("lang", "lang_hint"):
+                val = part.get_payload(decode=True)
+                lang_hint = (val.decode("utf-8", errors="ignore") if isinstance(val, bytes) else str(val or "")).strip() or None
+    else:
+        audio_bytes = bytes(buf)
+        lang_hint = request.query_params.get("lang")
+
+    return transcribe_audio(audio_bytes, filename=filename, lang_hint=lang_hint)
 
 
 @app.post("/api/voice/tts")
@@ -219,25 +317,53 @@ async def voice_tts(req: TtsRequest) -> Response:
 
 
 # =====================================================================
-# Phase 3: Investor Pre-Dossier PDF Generator (BF11)
+# Phase 3: Investor Pre-Dossier PDF Generator (BF11 — Server-Verified Only)
 # =====================================================================
 @app.post("/api/dossier/pdf")
 async def dossier_pdf(req: DossierPdfRequest) -> Response:
-    """Generate an AFI-branded investor pre-dossier PDF."""
-    zones_data = req.zones
-    if not zones_data and req.zone_codes:
-        zones_data = compare_zones(req.zone_codes).get("zones", [])
-    pdf_bytes = generate_predossier_pdf(
-        investor_project=req.investor_project,
-        surface_m2=req.surface_m2,
-        governorate=req.governorate,
-        zones=zones_data,
-        notes=req.notes,
-    )
+    """Generate an AFI-branded investor pre-dossier PDF using strictly server-fetched AFI DB facts."""
+    requested_ids = list(dict.fromkeys((req.zone_codes or []) + (req.zone_ids or [])))
+    zones_data = compare_zones(requested_ids[:6]).get("zones", []) if requested_ids else []
+    try:
+        pdf_bytes = generate_predossier_pdf(
+            investor_project=req.investor_project,
+            surface_m2=req.surface_m2,
+            governorate=req.governorate,
+            zones=zones_data,
+            notes=req.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="PDF generation failed.") from exc
+
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": 'attachment; filename="dalila_predossier_afi.pdf"'},
+    )
+
+
+# =====================================================================
+# R04: Allowlisted Official Zone Cahier des Charges PDF Route
+# =====================================================================
+@app.get("/data/cahier_charges/{filename:path}")
+async def download_cahier_pdf(filename: str) -> FileResponse:
+    """Serve ONLY approved .pdf files inside data/cahier_charges/ with strict path-traversal containment."""
+    if not filename or ".." in filename or "/" in filename or "\\" in filename or "\x00" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only official PDF files are allowed.")
+
+    cahiers_dir = (PROJECT_ROOT / "data" / "cahier_charges").resolve()
+    target = (cahiers_dir / filename).resolve()
+    if target.parent != cahiers_dir or not target.is_file():
+        raise HTTPException(status_code=404, detail="Cahier des charges PDF not found.")
+
+    return FileResponse(
+        path=str(target),
+        media_type="application/pdf",
+        filename=target.name,
     )
 
 
@@ -292,24 +418,24 @@ async def post_feedback(req: FeedbackRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/learning/run")
+@app.post("/api/learning/run", dependencies=[Depends(require_afi_admin)])
 async def learning_run(req: Optional[LearningRunRequest] = None) -> dict[str, Any]:
     cands = req.candidates if req else None
     return run_auto_learning(candidates=cands)
 
 
-@app.get("/api/learning/audit")
+@app.get("/api/learning/audit", dependencies=[Depends(require_afi_admin)])
 async def learning_audit() -> dict[str, Any]:
     return get_audit_log()
 
 
-@app.get("/api/learning/unrecognized")
+@app.get("/api/learning/unrecognized", dependencies=[Depends(require_afi_admin)])
 async def learning_unrecognized(limit: int = 30) -> dict[str, Any]:
     """List anonymized unrecognized / negatively rated dialect questions for AFI agents (BF12)."""
     return get_unrecognized_questions(limit=limit)
 
 
-@app.post("/api/learning/{audit_id}/rollback")
+@app.post("/api/learning/{audit_id}/rollback", dependencies=[Depends(require_afi_admin)])
 async def learning_rollback(audit_id: int) -> dict[str, Any]:
     try:
         return rollback_learning_entry(audit_id)
@@ -322,7 +448,7 @@ async def get_sources() -> dict[str, Any]:
     return list_sources()
 
 
-@app.post("/api/sources")
+@app.post("/api/sources", dependencies=[Depends(require_afi_admin)])
 async def post_source(req: SourceCreateRequest) -> dict[str, Any]:
     try:
         return add_source(
@@ -336,7 +462,7 @@ async def post_source(req: SourceCreateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sources/{source_id}/refresh")
+@app.post("/api/sources/{source_id}/refresh", dependencies=[Depends(require_afi_admin)])
 async def post_source_refresh(source_id: int) -> dict[str, Any]:
     try:
         return refresh_source(source_id)

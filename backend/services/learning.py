@@ -1,36 +1,71 @@
-"""Phase 4 — Controlled Auto-Learning Loop, PII Anonymization & Audit/Rollback
+"""Phase 4 (Hardened) — Controlled Auto-Learning Loop, PII Anonymization & Publication-Specific Rollback
 (BF18, BF19, BF21, BNF15, BNF16, BNF17, BNF18).
 
 Implements:
-  - Strict PII anonymization (`anonymize_text`) stripping names, Tunisian phone numbers,
-    8-digit CIN numbers, emails, and RNE identifiers before any log analysis or learning.
-  - 4 automated gates for autonomous publication (no human approval needed to publish):
-      1. No Visitor Facts Gate (blocks visitor-claimed prices, surfaces, availabilities, subsidies)
-      2. Multi-Session Anti-Poisoning Gate (>= 2 distinct session_ids — BNF18)
-      3. OWL/RDF Consistency Gate (validate_ontology() after tentative add)
+  - Strict PII anonymization (`anonymize_text`) normalizing Unicode/Arabic-Indic digits first,
+    stripping emails, RNEs, international/local phones, ALL 8-digit ID/CIN/phone numbers,
+    and FR/EN/AR labeled or introduced multi-word names before any log analysis or external call.
+  - 4 automated gates for autonomous publication:
+      1. No Visitor Facts Gate (blocks visitor-claimed prices, surfaces, availabilities, subsidies —
+         even when disguised as a synonym label or paired with a spoofed URL; validates official URLs
+         by exact parsed hostname via urlparse().hostname)
+      2. Server-Verified Multi-Session Anti-Poisoning Gate (>= 2 distinct real session_ids verified
+         in server-side chatbot_logs — never trusts client-supplied distinct_sessions or fake IDs)
+      3. OWL/RDF Consistency Gate (validate_ontology() including owl:disjointWith contradiction checks)
       4. Regression Test Gate (core multilingual + BF20 checks must pass)
-  - Full audit log (`chatbot_learning_audit`) + instant AFI agent rollback (`BF21`, `BNF15`).
+  - Full audit log (`chatbot_learning_audit`) storing exact `added_triples` JSON per publication
+    + publication-specific rollback (`BF21`, `BNF15`) that removes ONLY that publication's triples
+    without overwriting or erasing later independent publications!
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from backend.config import settings
+from backend.db.connection import UnifiedDBConnection, get_db_connection
 from backend.services.ontology import get_ontology
 
 # PII Anonymization Patterns (BNF16)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 RNE_RE = re.compile(r"\b(?:RNE\s*[:#\-]?\s*)?\d{7}[A-Z](?:/[A-Z0-9]+)*\b", flags=re.I)
-TN_PHONE_INTL_RE = re.compile(r"(?:\+216|00216)[\s.\-]?\d{2}[\s.\-]?\d{3}[\s.\-]?\d{3}\b")
-CIN_LABELED_RE = re.compile(r"\b(?:CIN|C\.I\.N\.?|carte\s+d['’]identit[eé]|بطاقة\s+تعريف(?:\s+وطنية)?)\s*[:#\-n°]?\s*\d{8}\b", flags=re.I)
-EIGHT_DIGIT_ID_OR_PHONE_RE = re.compile(r"\b[01234579]\d[\s.\-]?\d{3}[\s.\-]?\d{3}\b")
-NAME_INTRO_RE = re.compile(
-    r"(\b(?:je\s+m['’]appelle|mon\s+nom\s+est|moi\s+c['’]est|my\s+name\s+is|اسمي|أنا\s+اسمي)\s+)([A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF]+){0,2})",
+INTL_PHONE_RE = re.compile(r"(?:\+|00)\d{1,3}[\s.\-]?(?:\d[\s.\-]?){7,12}\b")
+CIN_LABELED_RE = re.compile(
+    r"\b(?:CIN|C\.I\.N\.?|carte\s+d['’]identit[eé]|بطاقة\s+تعريف(?:\s+وطنية)?)\s*[:#\-n°]?\s*\d{8}\b",
     flags=re.I,
+)
+# Match ANY 8-digit identifier/phone (including leading 6 or 8 like 88123456)
+EIGHT_DIGIT_ID_OR_PHONE_RE = re.compile(r"(?<!\d)\d{2}[\s.\-]?\d{3}[\s.\-]?\d{3}(?!\d)")
+
+# Labeled or introduced personal names in FR / EN / AR (up to 5 name tokens)
+NAME_LABELED_RE = re.compile(
+    r"((?:^|[\s,;|(])(?:nom\s+et\s+pr[eé]nom|nom|pr[eé]nom|full\s+name|name|contact|promoteur|الاسم\s+واللقب|الاسم|اللقب)\s*[:=\-]\s*)"
+    r"([A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+){0,4})",
+    flags=re.I,
+)
+NAME_INTRO_RE = re.compile(
+    r"(\b(?:je\s+m['’]appelle|mon\s+nom\s+est|moi\s+c['’]est|my\s+name\s+is|اسمي|أنا\s+اسمي|انا\s+اسمي)\s+)"
+    r"([A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+){0,4})",
+    flags=re.I,
+)
+# R05: Catch unlabeled person names after 'Contactez', 'Contact', 'Pour', 'Mr/Mme/Mlle/Dr' (2+ Title-Case tokens)
+_DOMAIN_PROPER_NOUNS = {
+    "AFI", "APII", "APIA", "TIA", "FIPA", "ANPE", "GMG", "SICAD", "Dalila",
+    "Tunis", "Ariana", "Ben", "Arous", "Manouba", "Nabeul", "Zaghouan", "Bizerte",
+    "Beja", "Béja", "Jendouba", "Kef", "Siliana", "Sousse", "Monastir", "Mahdia",
+    "Sfax", "Kairouan", "Kasserine", "Sidi", "Bouzid", "Gabes", "Gabès", "Medenine",
+    "Médenine", "Tataouine", "Gafsa", "Tozeur", "Kebili", "Kébili", "Mghira",
+    "Soliman", "Sbikha", "Utique", "Zarzis", "Tunisie", "Tunisia", "Grand", "Zone",
+}
+NAME_UNLABELED_CONTEXT_RE = re.compile(
+    r"(\b(?i:contactez|contact|contacter|pour|de\s+la\s+part\s+de|m\.|mr\.?|mme\.?|mlle\.?|dr\.?)\s+)"
+    r"([A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ'\-]{1,24}(?:\s+[A-ZÀ-ÖØ-Ý][a-zà-öø-ÿ'\-]{1,24}){1,3})"
 )
 
 # Gate 1: Patterns indicating a visitor is trying to teach a factual price/surface/subsidy/availability
@@ -40,17 +75,56 @@ VISITOR_FACT_CLAIM_RE = re.compile(
     flags=re.I,
 )
 
-OFFICIAL_SOURCE_PREFIXES = ("afi.db", "https://www.afi.nat.tn", "https://afi.e-industrie.gov.tn", "https://www.tunisieindustrie.nat.tn", "https://tia.gov.tn", "https://www.apia.com.tn", "https://www.sicad.gov.tn", "https://formalites.industrie.gov.tn")
+OFFICIAL_SOURCE_HOSTS: set[str] = {
+    "www.afi.nat.tn",
+    "afi.nat.tn",
+    "afi.e-industrie.gov.tn",
+    "www.tunisieindustrie.nat.tn",
+    "tunisieindustrie.nat.tn",
+    "tia.gov.tn",
+    "www.tia.gov.tn",
+    "www.apia.com.tn",
+    "apia.com.tn",
+    "www.sicad.gov.tn",
+    "sicad.gov.tn",
+    "formalites.industrie.gov.tn",
+}
 
 
-def _get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(settings.db_file))
-    conn.row_factory = sqlite3.Row
-    return conn
+def _get_conn() -> UnifiedDBConnection:
+    return get_db_connection(db_path=settings.db_file)
+
+
+def _normalize_unicode_digits(text: str) -> str:
+    """Convert all Unicode decimal digits (e.g. Arabic-Indic ٠-٩, Persian ۰-۹) to ASCII 0-9."""
+    out: list[str] = []
+    for ch in text:
+        if ch.isdigit() and not ch.isascii():
+            try:
+                out.append(str(unicodedata.digit(ch)))
+                continue
+            except ValueError:
+                pass
+        out.append(ch)
+    return "".join(out)
+
+
+def _is_official_source_ref(source_ref: str) -> bool:
+    """Strictly verify official source_ref using parsed URL hostname (never startswith!)."""
+    ref = (source_ref or "").strip()
+    if ref == "afi.db":
+        return True
+    parsed = urlsplit(ref)
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    return host in OFFICIAL_SOURCE_HOSTS
 
 
 def ensure_learning_tables() -> None:
-    """Create chatbot_learning_audit in data/afi.db if not already present."""
+    """Create chatbot_learning_audit in data/afi.db and migrate added_triples column if needed."""
     conn = _get_conn()
     try:
         conn.execute(
@@ -68,26 +142,41 @@ def ensure_learning_tables() -> None:
                 rejection_reason TEXT,
                 ontology_version_id TEXT,
                 snapshot_before TEXT,
+                added_triples TEXT,
                 created_at TEXT NOT NULL,
                 rolled_back_at TEXT
             )
             """
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(chatbot_learning_audit)").fetchall()}
+        if "added_triples" not in cols:
+            conn.execute("ALTER TABLE chatbot_learning_audit ADD COLUMN added_triples TEXT")
         conn.commit()
     finally:
         conn.close()
 
 
+def _scrub_unlabeled_person_match(m: re.Match[str]) -> str:
+    prefix, name_span = m.group(1), m.group(2)
+    tokens = name_span.split()
+    if all(tok in _DOMAIN_PROPER_NOUNS for tok in tokens):
+        return m.group(0)
+    return f"{prefix}[NOM]"
+
+
 def anonymize_text(text: str) -> str:
-    """Strictly strip personal names, Tunisian phones, 8-digit CIN, emails, and RNE IDs (BNF16)."""
+    """Strictly strip personal names (labeled & contextual), Tunisian/intl phones, 8-digit CIN/IDs, emails, and RNE IDs (BNF16, R05)."""
     if not text:
         return ""
-    s = EMAIL_RE.sub("[EMAIL]", text)
+    s = _normalize_unicode_digits(text)
+    s = EMAIL_RE.sub("[EMAIL]", s)
     s = RNE_RE.sub("[RNE]", s)
-    s = TN_PHONE_INTL_RE.sub("[TEL]", s)
+    s = INTL_PHONE_RE.sub("[TEL]", s)
     s = CIN_LABELED_RE.sub("[CIN]", s)
     s = EIGHT_DIGIT_ID_OR_PHONE_RE.sub("[ID_OR_TEL]", s)
+    s = NAME_LABELED_RE.sub(r"\1[NOM]", s)
     s = NAME_INTRO_RE.sub(r"\1[NOM]", s)
+    s = NAME_UNLABELED_CONTEXT_RE.sub(_scrub_unlabeled_person_match, s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -112,6 +201,49 @@ def record_feedback(log_id: int, avis: int, commentaire: Optional[str] = None) -
             "commentaire_anonymized": clean_comment,
             "updated_at": now,
         }
+    finally:
+        conn.close()
+
+
+def _verify_distinct_sessions_in_db(
+    session_ids: list[str],
+    log_ids: Optional[list[int]] = None,
+    term: Optional[str] = None,
+) -> int:
+    """Count ONLY distinct session_ids verified in server-side chatbot_logs whose question actually supports `term` (BNF18, R06)."""
+    conn = _get_conn()
+    try:
+        verified: set[str] = set()
+        term_norm = (term or "").strip().lower()
+
+        def _row_supports_term(question: str) -> bool:
+            if not term_norm:
+                return True
+            return term_norm in (question or "").lower()
+
+        if log_ids:
+            clean_lids = [int(x) for x in log_ids if str(x).isdigit()]
+            if clean_lids:
+                ph = ",".join("?" for _ in clean_lids)
+                rows = conn.execute(
+                    f"SELECT session_id, question FROM chatbot_logs WHERE id IN ({ph}) AND session_id IS NOT NULL AND TRIM(session_id) != ''",
+                    clean_lids,
+                ).fetchall()
+                for r in rows:
+                    if _row_supports_term(r["question"]):
+                        verified.add(str(r["session_id"]).strip())
+        if session_ids:
+            clean_sids = list({str(s).strip() for s in session_ids if str(s).strip()})
+            if clean_sids:
+                ph = ",".join("?" for _ in clean_sids)
+                rows = conn.execute(
+                    f"SELECT session_id, question FROM chatbot_logs WHERE session_id IN ({ph})",
+                    clean_sids,
+                ).fetchall()
+                for r in rows:
+                    if _row_supports_term(r["question"]):
+                        verified.add(str(r["session_id"]).strip())
+        return len(verified)
     finally:
         conn.close()
 
@@ -148,9 +280,11 @@ def _insert_audit_row(
     rejection_reason: Optional[str],
     ontology_version_id: Optional[str],
     snapshot_before: Optional[str],
+    added_triples: Optional[list[list[str]]] = None,
 ) -> int:
     ensure_learning_tables()
     now = datetime.now(timezone.utc).isoformat()
+    triples_json = json.dumps(added_triples, ensure_ascii=False) if added_triples else None
     conn = _get_conn()
     try:
         cur = conn.execute(
@@ -158,8 +292,8 @@ def _insert_audit_row(
             INSERT INTO chatbot_learning_audit (
                 candidate_type, term, lang_tag, target_concept, proposed_answer,
                 source_ref, distinct_sessions, status, rejection_reason,
-                ontology_version_id, snapshot_before, created_at, rolled_back_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ontology_version_id, snapshot_before, added_triples, created_at, rolled_back_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             """,
             (
                 candidate_type,
@@ -173,6 +307,7 @@ def _insert_audit_row(
                 rejection_reason,
                 ontology_version_id,
                 snapshot_before,
+                triples_json,
                 now,
             ),
         )
@@ -226,7 +361,6 @@ def _mine_log_candidates() -> tuple[list[dict[str, Any]], list[int]]:
         anon_q = anonymize_text(r["question"] or "")
         if len(anon_q) < 3:
             continue
-        # Extract candidate dialect/unrecognized tokens (>= 5 chars, not already in ontology)
         words = re.findall(r"[A-Za-z0-9_\u0600-\u06FF]{5,}", anon_q)
         matched_any_token = False
         for w in words:
@@ -246,10 +380,12 @@ def _mine_log_candidates() -> tuple[list[dict[str, Any]], list[int]]:
                     "proposed_answer": None,
                     "source_ref": "chatbot_logs",
                     "session_ids": set(),
+                    "log_ids": set(),
                 },
             )
             if r["session_id"]:
                 entry["session_ids"].add(r["session_id"])
+            entry["log_ids"].add(int(r["id"]))
 
         if not matched_any_token:
             key = anon_q.lower()[:120]
@@ -263,14 +399,17 @@ def _mine_log_candidates() -> tuple[list[dict[str, Any]], list[int]]:
                     "proposed_answer": None,
                     "source_ref": "chatbot_logs",
                     "session_ids": set(),
+                    "log_ids": set(),
                 },
             )
             if r["session_id"]:
                 entry["session_ids"].add(r["session_id"])
+            entry["log_ids"].add(int(r["id"]))
 
     out: list[dict[str, Any]] = []
     for item in token_groups.values():
         item["session_ids"] = list(item["session_ids"])
+        item["log_ids"] = list(item["log_ids"])
         out.append(item)
     return out, processed_ids
 
@@ -329,23 +468,27 @@ def run_auto_learning(candidates: Optional[list[dict[str, Any]]] = None) -> dict
         lang_tag = str(cand.get("lang_tag") or "tn-Latn").strip()
         target_concept = cand.get("target_concept")
         proposed_answer = anonymize_text(str(cand.get("proposed_answer") or "")) or None
-        source_ref = str(cand.get("source_ref") or "visitor_conversations")
-        session_ids = list({str(s) for s in (cand.get("session_ids") or []) if str(s).strip()})
-        distinct_sessions = int(cand.get("distinct_sessions") or len(session_ids))
+        source_ref = str(cand.get("source_ref") or "visitor_conversations").strip()
 
-        # GATE 1: No Visitor Facts Gate (rejects visitor-taught prices, surfaces, availabilities, subsidies)
+        # R06: Server-verified term-bound session counting ONLY (never trust client counts or unrelated sessions!)
+        session_ids = [str(s).strip() for s in (cand.get("session_ids") or []) if str(s).strip()]
+        log_ids = [int(x) for x in (cand.get("log_ids") or []) if str(x).isdigit()]
+        distinct_sessions = _verify_distinct_sessions_in_db(session_ids, log_ids, term=clean_term)
+
+        # GATE 1: No Visitor Facts Gate (strictly blocks prices/surfaces/subsidies/availability,
+        # especially when disguised as a synonym label or paired with a spoofed URL!)
         combined_text = f"{clean_term} {proposed_answer or ''}"
-        is_official_backed = any(source_ref.startswith(p) for p in OFFICIAL_SOURCE_PREFIXES)
-        if VISITOR_FACT_CLAIM_RE.search(combined_text) and not is_official_backed:
+        is_official_backed = _is_official_source_ref(source_ref)
+        if VISITOR_FACT_CLAIM_RE.search(combined_text) and (ctype == "synonym" or not is_official_backed):
             reason = "gate1_no_visitor_facts: visitor cannot teach prices, surfaces, availability, or subsidies"
             aid = _insert_audit_row(ctype, clean_term, lang_tag, target_concept, proposed_answer, source_ref, distinct_sessions, "rejected", reason, None, None)
             rejected_cnt += 1
             results.append({"audit_id": aid, "term": clean_term, "status": "rejected", "reason": reason})
             continue
 
-        # GATE 2: Multi-Session Anti-Poisoning Gate (>= 2 distinct sessions — BNF18)
+        # GATE 2: Server-Verified Multi-Session Anti-Poisoning Gate (>= 2 distinct verified sessions — BNF18)
         if distinct_sessions < 2:
-            reason = f"gate2_anti_poisoning_bnf18: requires >= 2 distinct sessions (got {distinct_sessions})"
+            reason = f"gate2_anti_poisoning_bnf18: requires >= 2 distinct verified sessions in chatbot_logs (got {distinct_sessions})"
             aid = _insert_audit_row(ctype, clean_term, lang_tag, target_concept, proposed_answer, source_ref, distinct_sessions, "rejected", reason, None, None)
             rejected_cnt += 1
             results.append({"audit_id": aid, "term": clean_term, "status": "rejected", "reason": reason})
@@ -376,7 +519,7 @@ def run_auto_learning(candidates: Optional[list[dict[str, Any]]] = None) -> dict
 
         val = ont.validate_ontology()
         if not val.get("valid"):
-            ont.rollback_version(add_rec["snapshot_before"])
+            ont.remove_triples(add_rec.get("added_triples", []), provenance="gate3_owl_inconsistency_revert")
             reason = f"gate3_owl_inconsistency: {val.get('errors')}"
             aid = _insert_audit_row(ctype, clean_term, lang_tag, target_concept, proposed_answer, source_ref, distinct_sessions, "rejected", reason, add_rec["version_id"], add_rec["snapshot_before"])
             rejected_cnt += 1
@@ -386,7 +529,7 @@ def run_auto_learning(candidates: Optional[list[dict[str, Any]]] = None) -> dict
         # GATE 4: Regression Test Gate
         reg_ok, reg_msg = _mini_regression_check(ont, added_term=clean_term, expected_concept=str(target_concept))
         if not reg_ok:
-            ont.rollback_version(add_rec["snapshot_before"])
+            ont.remove_triples(add_rec.get("added_triples", []), provenance="gate4_regression_revert")
             reason = f"gate4_regression_failed: {reg_msg}"
             aid = _insert_audit_row(ctype, clean_term, lang_tag, target_concept, proposed_answer, source_ref, distinct_sessions, "rejected", reason, add_rec["version_id"], add_rec["snapshot_before"])
             rejected_cnt += 1
@@ -406,6 +549,7 @@ def run_auto_learning(candidates: Optional[list[dict[str, Any]]] = None) -> dict
             None,
             add_rec["version_id"],
             add_rec["snapshot_before"],
+            added_triples=add_rec.get("added_triples"),
         )
         published_cnt += 1
         results.append(
@@ -458,7 +602,7 @@ def get_audit_log() -> dict[str, Any]:
 
 
 def rollback_learning_entry(audit_id: int) -> dict[str, Any]:
-    """Immediately revert a published learning item (BF21, BNF15) so Dalila never uses it again."""
+    """Immediately revert ONLY the specified publication's triples (BF21, BNF15), preserving all other work."""
     ensure_learning_tables()
     conn = _get_conn()
     try:
@@ -472,16 +616,45 @@ def rollback_learning_entry(audit_id: int) -> dict[str, Any]:
         ont = get_ontology()
         reverted_via = "none"
         if entry["candidate_type"] == "synonym" and entry["target_concept"]:
-            if entry.get("snapshot_before"):
-                try:
-                    ont.rollback_version(entry["snapshot_before"])
-                    reverted_via = f"snapshot:{entry['snapshot_before']}"
-                except FileNotFoundError:
-                    ont.remove_synonym(entry["target_concept"], entry["term"], entry["lang_tag"] or "tn-Latn", provenance=f"rollback_audit_{audit_id}")
-                    reverted_via = "remove_synonym"
+            # R07: Check if another active 'published' audit row still owns the exact same (target_concept, term, lang_tag)
+            other_owners = conn.execute(
+                """
+                SELECT COUNT(*) FROM chatbot_learning_audit
+                WHERE id != ?
+                  AND status = 'published'
+                  AND candidate_type = 'synonym'
+                  AND target_concept = ?
+                  AND LOWER(term) = LOWER(?)
+                  AND COALESCE(lang_tag, '') = COALESCE(?, '')
+                """,
+                (int(audit_id), entry["target_concept"], entry["term"], entry.get("lang_tag") or ""),
+            ).fetchone()[0]
+
+            if other_owners > 0:
+                reverted_via = "retained_for_other_owner"
             else:
-                ont.remove_synonym(entry["target_concept"], entry["term"], entry["lang_tag"] or "tn-Latn", provenance=f"rollback_audit_{audit_id}")
-                reverted_via = "remove_synonym"
+                raw_triples = entry.get("added_triples")
+                if raw_triples:
+                    try:
+                        triples = json.loads(raw_triples)
+                        ont.remove_triples(triples, provenance=f"rollback_audit_{audit_id}")
+                        reverted_via = "remove_triples"
+                    except Exception:
+                        ont.remove_synonym(
+                            entry["target_concept"],
+                            entry["term"],
+                            entry["lang_tag"] or "tn-Latn",
+                            provenance=f"rollback_audit_{audit_id}",
+                        )
+                        reverted_via = "remove_synonym"
+                else:
+                    ont.remove_synonym(
+                        entry["target_concept"],
+                        entry["term"],
+                        entry["lang_tag"] or "tn-Latn",
+                        provenance=f"rollback_audit_{audit_id}",
+                    )
+                    reverted_via = "remove_synonym"
 
         now = datetime.now(timezone.utc).isoformat()
         conn.execute(

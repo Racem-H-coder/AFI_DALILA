@@ -38,9 +38,13 @@ PROVENANCE_LOG_PATH = VERSIONS_DIR / "provenance_log.json"
 SEMANTIC_STOPWORDS: set[str] = {
     "de", "la", "le", "les", "du", "des", "un", "une", "en", "au", "aux", "et", "ou", "a", "à",
     "ce", "cet", "cette", "ces", "je", "tu", "il", "elle", "nous", "vous", "mon", "ma", "mes",
-    "pour", "par", "sur", "dans", "avec", "sans", "est", "sont", "qui", "que", "quoi", "oui", "non",
+    "moi", "toi", "lui", "leur", "leurs", "aidez", "aide", "aider", "plait", "plaît", "maintenant",
+    "svp", "merci", "bonjour", "salut", "veuillez", "sil", "s'il", "comment", "combien", "quoi",
+    "sais", "commencer", "creer", "créer", "fama", "famma", "fammech", "savoir", "peux", "pouvez", "voulez", "voudrais",
+    "pour", "par", "sur", "dans", "avec", "sans", "est", "sont", "qui", "que", "oui", "non",
     "in", "to", "of", "the", "and", "or", "for", "on", "at", "by", "is", "are", "was", "an", "my",
-    "fi", "f", "men", "w", "el", "al", "li", "bi",
+    "help", "please", "now", "need", "want", "hello", "thanks",
+    "fi", "f", "men", "w", "el", "al", "li", "bi", "wala",
     "في", "من", "على", "عن", "إلى", "الى", "مع", "أو", "او", "هو", "هي", "ما", "هل", "ان", "أن",
 }
 
@@ -59,9 +63,17 @@ MANDATORY_FAMILIES: list[str] = [
 ]
 
 SPARQL_FORBIDDEN_RE = re.compile(
-    r"\b(INSERT|DELETE|DROP|CLEAR|LOAD|CREATE|COPY|MOVE|ADD|WITH)\b",
+    r"(?<![?$:])\b(INSERT|DELETE|DROP|CLEAR|LOAD|CREATE|COPY|MOVE|ADD|WITH|SERVICE|FROM)\b",
     flags=re.I,
 )
+
+CORE_DISJOINT_PAIRS: list[tuple[str, str]] = [
+    ("Lot", "ServiceAFI"),
+    ("Lot", "Organisme"),
+    ("Lot", "Incitation"),
+    ("Lieu", "ServiceAFI"),
+    ("Organisme", "ServiceAFI"),
+]
 
 COM_ID_TO_ONTOLOGY: dict[int, str] = {
     1: "Aeroport",
@@ -952,8 +964,13 @@ class DalilaOntology:
             res = list(self.graph.query(q))
             counts[fam] = int(res[0][0]) if res else 0
 
+        try:
+            rel_path = str(self.ttl_path.relative_to(PROJECT_ROOT)).replace("\\", "/")
+        except ValueError:
+            rel_path = str(self.ttl_path).replace("\\", "/")
+
         return {
-            "ontology_path": str(self.ttl_path.relative_to(PROJECT_ROOT)).replace("\\", "/"),
+            "ontology_path": rel_path,
             "version": self.version,
             "total_triples": len(self.graph),
             "mandatory_families_count": len(MANDATORY_FAMILIES),
@@ -1083,7 +1100,9 @@ class DalilaOntology:
         if not cleaned:
             raise ValueError("Empty SPARQL query.")
         if SPARQL_FORBIDDEN_RE.search(cleaned):
-            raise ValueError("Write/update SPARQL operations (INSERT/DELETE/DROP/etc.) are strictly forbidden.")
+            raise ValueError(
+                "Write, update, federated (SERVICE), and external dataset (LOAD/FROM) SPARQL operations are strictly forbidden."
+            )
         if not re.search(r"\b(SELECT|ASK)\b", cleaned, flags=re.I):
             raise ValueError("Only read-only SELECT and ASK SPARQL 1.1 queries are allowed.")
 
@@ -1118,6 +1137,11 @@ class DalilaOntology:
         self.graph.serialize(destination=str(self.versions_dir / snap_name), format="turtle")
         return version_id, snap_name
 
+    def _atomic_save_graph(self) -> None:
+        tmp_path = self.ttl_path.with_suffix(".ttl.tmp")
+        self.graph.serialize(destination=str(tmp_path), format="turtle")
+        shutil.move(str(tmp_path), str(self.ttl_path))
+
     def add_synonym(
         self,
         concept_uri: str,
@@ -1125,29 +1149,69 @@ class DalilaOntology:
         lang_tag: str,
         provenance: str = "manual",
     ) -> dict[str, Any]:
-        """Add a skos:altLabel synonym with pre-change snapshot and structured BNF15 provenance entry."""
+        """Add a skos:altLabel synonym with exact added-triple tracking & BNF15 provenance entry."""
         uri = AFI[concept_uri] if not concept_uri.startswith("http") else URIRef(concept_uri)
         if (uri, None, None) not in self.graph:
             raise ValueError(f"Concept URI not found in ontology: {uri}")
 
         version_id, snapshot = self._save_snapshot(f"before_add_{label}")
         now_iso = datetime.now(timezone.utc).isoformat()
-        lit = Literal(label.strip(), lang=lang_tag.strip())
+        clean_lbl = label.strip()
+        clean_lang = lang_tag.strip()
+        lit = Literal(clean_lbl, lang=clean_lang)
         self.graph.add((uri, SKOS.altLabel, lit))
         self.graph.add((uri, DCTERMS.modified, Literal(now_iso, datatype=XSD.dateTime)))
-        self.graph.serialize(destination=str(self.ttl_path), format="turtle")
+        self._atomic_save_graph()
         self._rebuild_fast_indexes()
+
+        added_triples = [
+            [str(uri), str(SKOS.altLabel), clean_lbl, "literal", clean_lang],
+        ]
 
         record = {
             "version_id": version_id,
             "action": "add_synonym",
             "concept_uri": str(uri),
-            "label": label.strip(),
-            "lang_tag": lang_tag.strip(),
+            "label": clean_lbl,
+            "lang_tag": clean_lang,
+            "added_triples": added_triples,
             "source": provenance,
             "created_at": now_iso,
             "snapshot_before": snapshot,
             "rolled_back": False,
+        }
+        self._append_provenance(record)
+        return record
+
+    def remove_triples(self, triples: list[list[str]], provenance: str = "rollback") -> dict[str, Any]:
+        """Remove ONLY the specified RDF triples (publication-specific rollback, preserving all other work)."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        removed_count = 0
+        for item in triples:
+            if len(item) < 4:
+                continue
+            s_uri = URIRef(item[0])
+            p_uri = URIRef(item[1])
+            obj_val = item[2]
+            obj_kind = item[3]
+            extra = item[4] if len(item) > 4 else None
+            if obj_kind == "uri":
+                o_node: Any = URIRef(obj_val)
+            elif extra:
+                o_node = Literal(obj_val, lang=extra)
+            else:
+                o_node = Literal(obj_val)
+            if (s_uri, p_uri, o_node) in self.graph:
+                self.graph.remove((s_uri, p_uri, o_node))
+                removed_count += 1
+
+        self._atomic_save_graph()
+        self._rebuild_fast_indexes()
+        record = {
+            "action": "remove_triples",
+            "removed_count": removed_count,
+            "source": provenance,
+            "created_at": now_iso,
         }
         self._append_provenance(record)
         return record
@@ -1159,7 +1223,7 @@ class DalilaOntology:
         lit = Literal(label.strip(), lang=lang_tag.strip())
         existed = (uri, SKOS.altLabel, lit) in self.graph
         self.graph.remove((uri, SKOS.altLabel, lit))
-        self.graph.serialize(destination=str(self.ttl_path), format="turtle")
+        self._atomic_save_graph()
         self._rebuild_fast_indexes()
 
         record = {
@@ -1220,8 +1284,69 @@ class DalilaOntology:
                     errors.append(f"Stale live-DB property {local_p} found on {s}")
                     break
 
+        # OWL 2 RL disjointness check: collect explicit owl:disjointWith axioms + core disjoint pairs
+        disjoint_pairs: set[tuple[URIRef, URIRef]] = set()
+        for c1, c2 in CORE_DISJOINT_PAIRS:
+            disjoint_pairs.add((AFI[c1], AFI[c2]))
+            disjoint_pairs.add((AFI[c2], AFI[c1]))
+        for c1, c2 in fresh.subject_objects(OWL.disjointWith):
+            if isinstance(c1, URIRef) and isinstance(c2, URIRef):
+                disjoint_pairs.add((c1, c2))
+                disjoint_pairs.add((c2, c1))
+
+        # Build transitive rdfs:subClassOf map
+        super_map: dict[URIRef, set[URIRef]] = {}
+        for sub, sup in fresh.subject_objects(RDFS.subClassOf):
+            if isinstance(sub, URIRef) and isinstance(sup, URIRef):
+                super_map.setdefault(sub, set()).add(sup)
+
+        def _expand_types(direct_types: set[URIRef]) -> set[URIRef]:
+            expanded = set(direct_types)
+            stack = list(direct_types)
+            while stack:
+                cur = stack.pop()
+                for sup in super_map.get(cur, ()):
+                    if sup not in expanded:
+                        expanded.add(sup)
+                        stack.append(sup)
+            return expanded
+
+        subj_types: dict[URIRef, set[URIRef]] = {}
+        for s, t in fresh.subject_objects(RDF.type):
+            if isinstance(s, URIRef) and isinstance(t, URIRef):
+                subj_types.setdefault(s, set()).add(t)
+
+        for s, direct_ts in subj_types.items():
+            if len(direct_ts) < 2 and not any(t in super_map for t in direct_ts):
+                continue
+            all_ts = _expand_types(direct_ts)
+            ts_list = list(all_ts)
+            found_conflict = False
+            for i in range(len(ts_list)):
+                for j in range(i + 1, len(ts_list)):
+                    if (ts_list[i], ts_list[j]) in disjoint_pairs:
+                        c1_name = str(ts_list[i]).split("#")[-1]
+                        c2_name = str(ts_list[j]).split("#")[-1]
+                        errors.append(f"OWL disjointness contradiction: {s} is typed as both {c1_name} and {c2_name}")
+                        found_conflict = True
+                        break
+                if found_conflict:
+                    break
+
+        # R12: OWL FunctionalProperty contradiction check (distinct values on any owl:FunctionalProperty)
+        for prop in fresh.subjects(RDF.type, OWL.FunctionalProperty):
+            by_subj: dict[Any, set[Any]] = {}
+            for s, o in fresh.subject_objects(prop):
+                by_subj.setdefault(s, set()).add(o)
+            for s, vals in by_subj.items():
+                if len(vals) > 1:
+                    errors.append(
+                        f"OWL FunctionalProperty contradiction: {s} has {len(vals)} distinct values for {prop}"
+                    )
+
         return {
             "valid": len(errors) == 0,
+            "owl_profile": "OWL2-RL-Disjointness+FunctionalProperty",
             "reloaded_triples": len(fresh),
             "mandatory_families_verified": len(MANDATORY_FAMILIES) - sum(1 for e in errors if "Missing mandatory" in e),
             "errors": errors,
