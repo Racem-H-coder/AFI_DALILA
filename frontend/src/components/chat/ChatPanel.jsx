@@ -1,0 +1,535 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle, History, Mic, MicOff, Plus, RotateCcw, Send, Square, ThumbsDown, ThumbsUp,
+  Volume2, VolumeX, X, MapPin, Languages,
+} from 'lucide-react';
+import { useApp } from '../../state/AppContext';
+import { DATA_MODE, sendChat, sendFeedback } from '../../services/api';
+import { useVoice } from '../../hooks/useVoice';
+import { LANG_BY_CODE } from '../../i18n/languages';
+import DalilaAvatar from './DalilaAvatar';
+import MessageContent from './MessageContent';
+import MicConsent from './MicConsent';
+
+const MAX = 500;
+const SESS_KEY = 'dalila.sessions';
+const CUR_KEY = 'dalila.currentSession';
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+function loadSessions() {
+  try {
+    return JSON.parse(localStorage.getItem(SESS_KEY)) || [];
+  } catch {
+    return [];
+  }
+}
+
+function newSession() {
+  return { id: uid(), title: '', updatedAt: Date.now(), messages: [] };
+}
+
+function fmtTime(ts, lang) {
+  return new Intl.DateTimeFormat(LANG_BY_CODE[lang]?.speech || 'fr-FR', { hour: '2-digit', minute: '2-digit' }).format(ts);
+}
+
+function Feedback({ msg, onRate }) {
+  const { t } = useApp();
+  const [comment, setComment] = useState('');
+  if (msg.feedback?.sent) return <p className="mt-1 text-[11px] font-semibold text-afi-green">{t('chat.thanks')}</p>;
+  return (
+    <div className="mt-1.5">
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={() => onRate(msg, 1)}
+          aria-label={t('chat.useful')}
+          title={t('chat.useful')}
+          className="rounded-md p-1 text-slate-400 hover:bg-afi-green/10 hover:text-afi-green"
+        >
+          <ThumbsUp size={14} />
+        </button>
+        <button
+          type="button"
+          onClick={() => onRate(msg, -1, null, true)}
+          aria-label={t('chat.notUseful')}
+          title={t('chat.notUseful')}
+          className={`rounded-md p-1 hover:bg-afi-orange/10 hover:text-afi-orange ${msg.feedback?.pendingNegative ? 'text-afi-orange' : 'text-slate-400'}`}
+        >
+          <ThumbsDown size={14} />
+        </button>
+      </div>
+      {msg.feedback?.pendingNegative && (
+        <form
+          className="mt-1.5 flex gap-1.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onRate(msg, -1, comment);
+          }}
+        >
+          <input
+            className="input py-1.5 text-xs"
+            value={comment}
+            maxLength={300}
+            onChange={(e) => setComment(e.target.value)}
+            placeholder={t('chat.commentPh')}
+            aria-label={t('chat.commentPh')}
+          />
+          <button type="submit" className="btn-primary px-3 py-1.5 text-xs">{t('chat.send')}</button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+export default function ChatPanel({ variant = 'drawer' }) {
+  const { t, lang, chat, closeChat, clearChatContext, route } = useApp();
+  const [sessions, setSessions] = useState(loadSessions);
+  const [currentId, setCurrentId] = useState(() => localStorage.getItem(CUR_KEY) || null);
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [autoRead, setAutoRead] = useState(() => localStorage.getItem('dalila.autoRead') === '1');
+  const [consent, setConsent] = useState(() => localStorage.getItem('dalila.micConsent') === '1');
+  const [askConsent, setAskConsent] = useState(false);
+  const listRef = useRef(null);
+  const inputRef = useRef(null);
+  const sendRef = useRef(null);
+
+  const session = useMemo(() => sessions.find((s) => s.id === currentId) || null, [sessions, currentId]);
+  const messages = session?.messages || [];
+  const context = chat.context;
+
+  useEffect(() => {
+    localStorage.setItem(SESS_KEY, JSON.stringify(sessions.slice(0, 12)));
+  }, [sessions]);
+  useEffect(() => {
+    if (currentId) localStorage.setItem(CUR_KEY, currentId);
+  }, [currentId]);
+  useEffect(() => localStorage.setItem('dalila.autoRead', autoRead ? '1' : '0'), [autoRead]);
+
+  // Language is detected by the backend from each message (lang: 'auto').
+  // The last detected language drives dictation, so the mic follows the conversation.
+  const detectedLang = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const d = messages[i].meta?.detected_lang;
+      if (d && LANG_BY_CODE[d]) return d;
+    }
+    return null;
+  }, [messages]);
+  const voice = useVoice({ lang: detectedLang || lang, onFinal: (txt) => sendRef.current?.(txt) });
+
+  // Auto-scroll on new content.
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, [messages.length, busy, voice.interim]);
+
+  // Prefill from other pages ("Ask Dalila about this property").
+  useEffect(() => {
+    if (chat.prefill) setInput(chat.prefill);
+    if (chat.open) setTimeout(() => inputRef.current?.focus(), 60);
+  }, [chat.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const patchSession = useCallback((id, fn) => {
+    setSessions((all) => all.map((s) => (s.id === id ? { ...fn(s), updatedAt: Date.now() } : s)));
+  }, []);
+
+  const send = useCallback(
+    async (raw) => {
+      const text = String(raw || '').trim().slice(0, MAX);
+      if (!text || busy) return;
+      let sid = currentId;
+      let base = session;
+      if (!base) {
+        base = newSession();
+        sid = base.id;
+        setSessions((all) => [base, ...all]);
+        setCurrentId(sid);
+      }
+      const userMsg = { id: uid(), role: 'user', content: text, ts: Date.now() };
+      const history = base.messages.filter((m) => !m.error);
+      setSessions((all) => {
+        const exists = all.some((s) => s.id === sid);
+        const list = exists ? all : [base, ...all];
+        return list.map((s) =>
+          s.id === sid ? { ...s, title: s.title || text.slice(0, 60), messages: [...s.messages, userMsg], updatedAt: Date.now() } : s
+        );
+      });
+      setInput('');
+      setBusy(true);
+      voice.stopSpeaking();
+      try {
+        const contexte = {
+          session_id: sid,
+          page: route.path,
+          ...(context
+            ? {
+                zone: context.zoneId,
+                lot: context.lotNum ?? null,
+                property: { kind: context.kind, reference: context.reference, zoneId: context.zoneId, name: context.name },
+              }
+            : {}),
+        };
+        // Always 'auto': the backend detects the language of this message and replies in it.
+        const res = await sendChat({ message: text, history, lang: 'auto', contexte });
+        const botMsg = {
+          id: uid(),
+          role: 'assistant',
+          content: res.message,
+          ts: Date.now(),
+          meta: {
+            detected_lang: res.detected_lang, script: res.script, rtl: res.rtl, provider: res.provider,
+            latency_ms: res.latency_ms, log_id: res.log_id, sources: res.sources || [], action: res.action,
+          },
+        };
+        patchSession(sid, (s) => ({ ...s, messages: [...s.messages, botMsg] }));
+        if (autoRead) voice.speak(botMsg.id, botMsg.content, { replyLang: res.detected_lang, script: res.script });
+      } catch {
+        patchSession(sid, (s) => ({
+          ...s,
+          messages: [...s.messages, { id: uid(), role: 'assistant', error: true, retry: text, content: t('chat.error'), ts: Date.now() }],
+        }));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [busy, currentId, session, lang, context, route.path, autoRead, voice, patchSession, t]
+  );
+  sendRef.current = send;
+
+  const rate = async (msg, avis, comment, openComment) => {
+    if (openComment) {
+      patchSession(currentId, (s) => ({
+        ...s,
+        messages: s.messages.map((m) => (m.id === msg.id ? { ...m, feedback: { pendingNegative: true } } : m)),
+      }));
+      return;
+    }
+    try {
+      if (msg.meta?.log_id) await sendFeedback({ log_id: msg.meta.log_id, avis, commentaire: comment || null });
+    } catch {
+      /* feedback is best-effort */
+    }
+    patchSession(currentId, (s) => ({
+      ...s,
+      messages: s.messages.map((m) => (m.id === msg.id ? { ...m, feedback: { sent: true, avis } } : m)),
+    }));
+  };
+
+  const retry = (msg) => {
+    patchSession(currentId, (s) => ({ ...s, messages: s.messages.filter((m) => m.id !== msg.id) }));
+    send(msg.retry);
+  };
+
+  const startNew = () => {
+    voice.stopSpeaking();
+    const s = newSession();
+    setSessions((all) => [s, ...all]);
+    setCurrentId(s.id);
+    setShowHistory(false);
+    clearChatContext();
+    inputRef.current?.focus();
+  };
+
+  const onMic = () => {
+    if (voice.listening) return voice.stopListening();
+    if (!consent) return setAskConsent(true);
+    return voice.startListening();
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      send(input);
+    }
+    if (e.key === 'Escape' && variant === 'drawer') closeChat();
+  };
+
+  const isDrawer = variant === 'drawer';
+  const shell = isDrawer
+    ? 'fixed inset-0 z-[1100] flex flex-col bg-white sm:inset-auto sm:bottom-5 sm:end-5 sm:h-[min(720px,calc(100vh-2.5rem))] sm:w-[420px] sm:rounded-3xl sm:border sm:border-afi-mist sm:shadow-lift'
+    : 'relative flex h-[calc(100vh-10rem)] min-h-[560px] flex-col overflow-hidden rounded-3xl border border-afi-mist bg-white shadow-card';
+
+  const suggestions = ['sugg.1', 'sugg.2', 'sugg.3', 'sugg.4'].map((k) => t(k));
+  const pastSessions = sessions.filter((s) => s.messages.length > 0);
+
+  return (
+    <section className={shell} role={isDrawer ? 'dialog' : 'region'} aria-label="Dalila" aria-modal={isDrawer || undefined}>
+      {/* Header */}
+      <header className="relative flex items-center gap-3 overflow-hidden bg-gradient-to-r from-afi-deep to-afi-blue px-4 py-3 text-white sm:rounded-t-3xl">
+        <DalilaAvatar size={44} status />
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-bold leading-tight">{t('chat.title')}</h2>
+          <p className="truncate text-xs text-white/80">{t('chat.subtitle')}</p>
+        </div>
+        {isDrawer && (
+          <button type="button" onClick={closeChat} aria-label={t('common.close')} className="rounded-lg p-2 hover:bg-white/15">
+            <X size={18} />
+          </button>
+        )}
+      </header>
+
+      {/* Toolbar: every chat action has a visible label */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-afi-mist bg-afi-ice/50 px-3 py-2">
+        <span
+          className="flex items-center gap-1.5 rounded-lg bg-white px-2 py-1.5 text-xs font-semibold text-afi-teal"
+          title={t('chat.autoLangHint')}
+          aria-live="polite"
+        >
+          <Languages size={14} aria-hidden />
+          {detectedLang ? t('chat.detectedLang', { l: LANG_BY_CODE[detectedLang].native }) : t('chat.autoLang')}
+        </span>
+        <button
+          type="button"
+          onClick={() => setShowHistory((h) => !h)}
+          aria-expanded={showHistory}
+          className={`flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold ${showHistory ? 'bg-afi-deep text-white' : 'text-afi-deep hover:bg-white'}`}
+        >
+          <History size={14} aria-hidden /> {t('chat.history')}
+        </button>
+        <button type="button" onClick={startNew} className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold text-afi-deep hover:bg-white">
+          <Plus size={14} aria-hidden /> {t('chat.newShort')}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setAutoRead((a) => !a);
+            voice.stopSpeaking();
+          }}
+          aria-pressed={autoRead}
+          className={`ms-auto flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold ${autoRead ? 'bg-afi-green/15 text-afi-green' : 'text-slate-600 hover:bg-white'}`}
+        >
+          {autoRead ? <Volume2 size={14} aria-hidden /> : <VolumeX size={14} aria-hidden />}
+          <span title={autoRead ? t('chat.voiceOn') : t('chat.voiceOff')}>{autoRead ? t('chat.voiceShortOn') : t('chat.voiceShortOff')}</span>
+        </button>
+        {DATA_MODE === 'mock' && <span className="demo-badge">{t('common.demo')}</span>}
+      </div>
+
+      {/* History drawer */}
+      {showHistory && (
+        <div className="max-h-[45%] shrink-0 overflow-y-auto border-b border-afi-mist bg-white p-3 shadow-card">
+          <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">{t('chat.history')}</h3>
+          {pastSessions.length === 0 && <p className="text-sm text-slate-500">{t('chat.noHistory')}</p>}
+          <ul className="space-y-1">
+            {pastSessions.map((s) => (
+              <li key={s.id}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurrentId(s.id);
+                    setShowHistory(false);
+                  }}
+                  className={`w-full rounded-lg px-3 py-2 text-start text-sm hover:bg-afi-ice ${s.id === currentId ? 'bg-afi-ice font-semibold' : ''}`}
+                >
+                  <span className="line-clamp-1">{s.title || '…'}</span>
+                  <span className="text-[11px] text-slate-400">
+                    {new Date(s.updatedAt).toLocaleString()} · {s.messages.length}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Messages */}
+      <div ref={listRef} className="flex-1 space-y-4 overflow-y-auto px-4 py-4" aria-live="polite" aria-relevant="additions">
+        {/* Welcome */}
+        <div className="flex items-start gap-2.5">
+          <DalilaAvatar size={32} ring={false} />
+          <div className="max-w-[85%] rounded-2xl rounded-ss-md border border-afi-mist bg-white px-3.5 py-2.5 text-sm shadow-sm">
+            {t('chat.welcome')}
+          </div>
+        </div>
+        {messages.length === 0 && (
+          <div className="ps-10">
+            <p className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-400">{t('chat.suggestions')}</p>
+            <div className="flex flex-col items-start gap-2">
+              {suggestions.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => send(s)}
+                  className="rounded-xl border border-afi-mist bg-afi-ice/60 px-3 py-2 text-start text-sm text-afi-deep hover:border-afi-cyan hover:bg-white"
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((m, i) =>
+          m.role === 'user' ? (
+            <div key={m.id} className="flex flex-col items-end">
+              <div dir="auto" className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-se-md bg-afi-deep px-3.5 py-2.5 text-sm text-white shadow-sm">
+                {m.content}
+              </div>
+              <span className="mt-1 text-[10px] text-slate-400">{fmtTime(m.ts, lang)}</span>
+            </div>
+          ) : (
+            <div key={m.id} className="flex items-start gap-2.5">
+              <DalilaAvatar size={32} ring={false} />
+              <div className="min-w-0 max-w-[88%]">
+                <div
+                  dir={m.meta?.rtl ? 'rtl' : 'auto'}
+                  className={`rounded-2xl rounded-ss-md border px-3.5 py-2.5 text-sm shadow-sm ${
+                    m.error ? 'border-afi-orange/40 bg-afi-orange/5 text-afi-ink' : 'border-afi-mist bg-white'
+                  }`}
+                >
+                  {m.error ? (
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle size={16} className="mt-0.5 shrink-0 text-afi-orange" aria-hidden />
+                      <div>
+                        <p>{m.content}</p>
+                        <button type="button" onClick={() => retry(m)} className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-afi-deep hover:underline">
+                          <RotateCcw size={12} /> {t('common.retry')}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <MessageContent
+                      text={m.content}
+                      disabled={busy || i < messages.length - 1}
+                      onChoice={(c) => send(c)}
+                      onNavigate={() => isDrawer && window.innerWidth < 640 && closeChat()}
+                    />
+                  )}
+                </div>
+                {!m.error && (
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[10px] text-slate-400">
+                    <span>{fmtTime(m.ts, lang)}</span>
+                    {m.meta?.detected_lang && <span className="uppercase">{m.meta.detected_lang}{m.meta.script ? ` · ${m.meta.script}` : ''}</span>}
+                    {m.meta?.latency_ms != null && <span>{t('chat.latency', { s: (m.meta.latency_ms / 1000).toFixed(1) })}</span>}
+                    {voice.ttsSupported && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          voice.speakingId === m.id
+                            ? voice.stopSpeaking()
+                            : voice.speak(m.id, m.content, { replyLang: m.meta?.detected_lang, script: m.meta?.script })
+                        }
+                        className="inline-flex items-center gap-1 font-semibold text-afi-teal hover:text-afi-deep"
+                      >
+                        {voice.speakingId === m.id ? <Square size={11} /> : <Volume2 size={12} />}
+                        {voice.speakingId === m.id ? t('chat.stop') : t('chat.play')}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {voice.speakingId === m.id && voice.dialectNotice && (
+                  <p className="px-1 text-[10px] font-semibold text-afi-warm">{t('chat.dialectVoice')}</p>
+                )}
+                {!m.error && m.meta?.log_id && <div className="px-1"><Feedback msg={m} onRate={rate} /></div>}
+              </div>
+            </div>
+          )
+        )}
+
+        {busy && (
+          <div className="flex items-center gap-2.5" aria-label={t('chat.typing')}>
+            <DalilaAvatar size={32} ring={false} />
+            <div className="flex items-center gap-2 rounded-2xl rounded-ss-md border border-afi-mist bg-white px-3.5 py-3">
+              {[0, 1, 2].map((d) => (
+                <span key={d} className="h-2 w-2 animate-dot-bounce rounded-full bg-afi-teal" style={{ animationDelay: `${d * 0.15}s` }} />
+              ))}
+              <span className="ms-1 text-xs text-slate-500">{t('chat.typing')}</span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Voice status / recognized text */}
+      {(voice.listening || voice.interim) && (
+        <div className="mx-3 mb-2 rounded-xl border border-afi-cyan/40 bg-afi-cyan/5 px-3 py-2" aria-live="assertive">
+          <p className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wide text-afi-blue">
+            <span className="relative flex h-2.5 w-2.5">
+              <span className="absolute inline-flex h-full w-full animate-pulse-ring rounded-full bg-afi-orange" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-afi-orange" />
+            </span>
+            {voice.listening ? t('chat.listening') : t('chat.recognized')}
+          </p>
+          {voice.interim && <p dir="auto" className="mt-1 text-sm text-afi-ink">{voice.interim}</p>}
+        </div>
+      )}
+      {voice.error && (
+        <div className="mx-3 mb-2 flex items-start gap-2 rounded-xl border border-afi-orange/30 bg-afi-orange/5 px-3 py-2 text-xs text-afi-ink" role="alert">
+          <MicOff size={14} className="mt-0.5 shrink-0 text-afi-orange" aria-hidden />
+          <span className="flex-1">{voice.error === 'denied' ? t('chat.micDenied') : t('chat.micUnavailable')}</span>
+          <button type="button" onClick={() => voice.setError(null)} aria-label={t('common.close')}><X size={14} /></button>
+        </div>
+      )}
+
+      {/* Context of the selected property */}
+      {context && (
+        <div className="mx-3 mb-2 flex items-center gap-2 rounded-xl bg-afi-sage px-3 py-1.5 text-xs text-afi-ink">
+          <MapPin size={13} className="shrink-0 text-afi-green" aria-hidden />
+          <span className="font-semibold">{t('chat.context')}:</span>
+          <span className="min-w-0 flex-1 truncate">{context.name}</span>
+          <button type="button" onClick={clearChatContext} aria-label={t('common.close')} className="rounded p-0.5 hover:bg-white/60">
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Composer */}
+      <form
+        className="flex items-end gap-2 border-t border-afi-mist p-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          send(input);
+        }}
+      >
+        <button
+          type="button"
+          onClick={onMic}
+          aria-pressed={voice.listening}
+          aria-label={voice.listening ? t('chat.micStop') : t('chat.mic')}
+          title={voice.listening ? t('chat.micStop') : t('chat.mic')}
+          className={`relative grid h-11 w-11 shrink-0 place-items-center rounded-xl border transition ${
+            voice.listening
+              ? 'border-afi-orange bg-afi-orange text-white'
+              : voice.sttSupported
+              ? 'border-afi-mist bg-white text-afi-deep hover:border-afi-cyan'
+              : 'border-afi-mist bg-afi-ice text-slate-400'
+          }`}
+        >
+          {voice.listening && <span className="absolute inset-0 animate-pulse-ring rounded-xl bg-afi-orange/50" aria-hidden />}
+          {voice.listening ? <Square size={16} className="relative" /> : <Mic size={18} />}
+        </button>
+        <div className="relative flex-1">
+          <textarea
+            ref={inputRef}
+            dir="auto"
+            rows={1}
+            value={input}
+            maxLength={MAX}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={onKeyDown}
+            placeholder={t('chat.placeholder')}
+            aria-label={t('chat.placeholder')}
+            className="input max-h-32 min-h-[44px] resize-none pe-12"
+          />
+          <span className={`pointer-events-none absolute bottom-1.5 end-2 text-[10px] ${input.length > 450 ? 'text-afi-orange' : 'text-slate-400'}`}>
+            {input.length}/{MAX}
+          </span>
+        </div>
+        <button type="submit" disabled={!input.trim() || busy} className="btn-accent h-11 w-11 shrink-0 p-0" aria-label={t('chat.send')}>
+          <Send size={17} className="rtl:-scale-x-100" />
+        </button>
+      </form>
+
+      {askConsent && (
+        <MicConsent
+          onAccept={() => {
+            localStorage.setItem('dalila.micConsent', '1');
+            setConsent(true);
+            setAskConsent(false);
+            voice.startListening();
+          }}
+          onDecline={() => setAskConsent(false)}
+        />
+      )}
+    </section>
+  );
+}

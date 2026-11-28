@@ -1,0 +1,193 @@
+// Voice layer: Web Speech API first (existing Dalila behaviour), backend
+// STT/TTS (/api/voice/*) in live mode when the browser lacks support or
+// a dialect voice. Text is always shown, voice is optional (BNF7).
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { LANG_BY_CODE } from '../i18n/languages';
+import { DATA_MODE, synthesize, transcribe } from '../services/api';
+
+const SR = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
+
+/** Remove response markers so the synthesizer reads clean text. */
+export function speakableText(msg) {
+  return String(msg || '')
+    .replace(/\[\[ZONE:[^:\]]+:([^\]]+)\]\]/g, '$1')
+    .replace(/\[\[LOT:[^:\]]+:([^\]]+)\]\]/g, '$1')
+    .replace(/\[\[CHOIX:([^\]]+)\]\]/g, '')
+    .replace(/\[\[PDF:.*?:([^:\]]+)\]\]/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/^\s*[-·]\s*/gm, '')
+    .replace(/\s+\n/g, '\n')
+    .trim();
+}
+
+function pickVoice(code) {
+  const voices = window.speechSynthesis?.getVoices?.() || [];
+  const exact = voices.find((v) => v.lang?.toLowerCase() === code.toLowerCase());
+  if (exact) return exact;
+  const base = code.split('-')[0].toLowerCase();
+  return voices.find((v) => v.lang?.toLowerCase().startsWith(base)) || null;
+}
+
+export function useVoice({ lang, onFinal }) {
+  const [listening, setListening] = useState(false);
+  const [interim, setInterim] = useState('');
+  const [speakingId, setSpeakingId] = useState(null);
+  const [error, setError] = useState(null); // 'unavailable' | 'denied' | null
+  const [dialectNotice, setDialectNotice] = useState(false);
+  const recRef = useRef(null);
+  const mediaRef = useRef(null);
+  const audioRef = useRef(null);
+  const finalRef = useRef(onFinal);
+  finalRef.current = onFinal;
+
+  const sttSupported = !!SR || (DATA_MODE === 'live' && typeof MediaRecorder !== 'undefined');
+  const secure = typeof window !== 'undefined' && (window.isSecureContext || location.hostname === 'localhost');
+
+  // Some browsers load voices asynchronously.
+  useEffect(() => {
+    if (!window.speechSynthesis) return undefined;
+    const noop = () => {};
+    window.speechSynthesis.addEventListener?.('voiceschanged', noop);
+    window.speechSynthesis.getVoices();
+    return () => window.speechSynthesis.removeEventListener?.('voiceschanged', noop);
+  }, []);
+
+  const stopListening = useCallback(() => {
+    recRef.current?.stop?.();
+    if (mediaRef.current?.state === 'recording') mediaRef.current.stop();
+  }, []);
+
+  const startListening = useCallback(async () => {
+    setError(null);
+    setInterim('');
+    if (!secure || !sttSupported) {
+      setError('unavailable');
+      return;
+    }
+    const meta = LANG_BY_CODE[lang] || LANG_BY_CODE.fr;
+    if (SR) {
+      const rec = new SR();
+      rec.lang = meta.speech;
+      rec.interimResults = true;
+      rec.continuous = false;
+      rec.maxAlternatives = 1;
+      let finalText = '';
+      rec.onresult = (e) => {
+        let txt = '';
+        for (let i = e.resultIndex; i < e.results.length; i += 1) {
+          txt += e.results[i][0].transcript;
+          if (e.results[i].isFinal) finalText = txt;
+        }
+        setInterim(txt);
+      };
+      rec.onerror = (e) => {
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') setError('denied');
+        else if (e.error !== 'no-speech' && e.error !== 'aborted') setError('unavailable');
+      };
+      rec.onend = () => {
+        setListening(false);
+        recRef.current = null;
+        if (finalText.trim()) finalRef.current?.(finalText.trim());
+      };
+      recRef.current = rec;
+      try {
+        rec.start();
+        setListening(true);
+      } catch {
+        setError('unavailable');
+      }
+      return;
+    }
+    // Fallback: record and send to backend faster-whisper (live mode only).
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      const mr = new MediaRecorder(stream);
+      mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+      mr.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        setListening(false);
+        try {
+          const res = await transcribe(new Blob(chunks, { type: mr.mimeType }), lang);
+          if (res?.ok && res.text) finalRef.current?.(res.text);
+          else setError('unavailable');
+        } catch {
+          setError('unavailable');
+        }
+      };
+      mediaRef.current = mr;
+      mr.start();
+      setListening(true);
+      setTimeout(() => mr.state === 'recording' && mr.stop(), 12000);
+    } catch {
+      setError('denied');
+    }
+  }, [lang, secure, sttSupported]);
+
+  const stopSpeaking = useCallback(() => {
+    window.speechSynthesis?.cancel();
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    setSpeakingId(null);
+  }, []);
+
+  const speak = useCallback(
+    async (id, text, { replyLang, script } = {}) => {
+      stopSpeaking();
+      const code = replyLang || lang;
+      const meta = LANG_BY_CODE[code] || LANG_BY_CODE.fr;
+      const clean = speakableText(text);
+      if (!clean) return;
+      setSpeakingId(id);
+
+      if (DATA_MODE === 'live') {
+        try {
+          const url = await synthesize({ text: clean, lang: code, script: script || 'latin' });
+          if (url) {
+            const a = new Audio(url);
+            audioRef.current = a;
+            a.onended = () => setSpeakingId(null);
+            await a.play();
+            return;
+          }
+        } catch {
+          /* fall back to the browser voice below (BNF4) */
+        }
+      }
+      if (!window.speechSynthesis) {
+        setSpeakingId(null);
+        return;
+      }
+      let voice = pickVoice(meta.speech);
+      let usedLang = meta.speech;
+      const isDialect = !!meta.ttsFallback;
+      if (isDialect && (!voice || !voice.lang.toLowerCase().startsWith(meta.speech.toLowerCase()))) {
+        voice = pickVoice(meta.ttsFallback) || voice;
+        usedLang = meta.ttsFallback;
+        setDialectNotice(true);
+      } else setDialectNotice(false);
+      const u = new SpeechSynthesisUtterance(clean);
+      u.lang = usedLang;
+      if (voice) u.voice = voice;
+      u.rate = 1;
+      u.onend = () => setSpeakingId(null);
+      u.onerror = () => setSpeakingId(null);
+      window.speechSynthesis.speak(u);
+    },
+    [lang, stopSpeaking]
+  );
+
+  useEffect(() => () => {
+    recRef.current?.abort?.();
+    window.speechSynthesis?.cancel();
+  }, []);
+
+  return {
+    listening, interim, error, setError, startListening, stopListening,
+    speak, stopSpeaking, speakingId, dialectNotice,
+    sttSupported: sttSupported && secure,
+    ttsSupported: !!window.speechSynthesis || DATA_MODE === 'live',
+  };
+}
