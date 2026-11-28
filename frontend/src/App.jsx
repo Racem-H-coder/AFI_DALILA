@@ -7,6 +7,9 @@ import ChatLauncher from './components/chat/ChatLauncher';
 import Landing from './pages/Landing';
 import Toast from './components/shared/Toast';
 import CompareTray from './components/compare/CompareTray';
+import { A11yProvider, useA11y } from './a11y/A11yContext';
+import AccessibilityPanel from './a11y/AccessibilityPanel';
+import ReaderBar from './a11y/ReaderBar';
 
 // Secondary pages are loaded on demand (smaller first load).
 const FindLand = lazy(() => import('./pages/FindLand'));
@@ -41,6 +44,7 @@ const PAGES = {
 
 function Shell() {
   const { route, chat, closeChat } = useApp();
+  const a11y = useA11y();
   const Page = PAGES[route.name] || Landing;
   const onChatPage = route.name === 'chat';
 
@@ -53,7 +57,7 @@ function Shell() {
     // comparison bar never hide the last content of the page.
     <div className="flex min-h-screen flex-col max-md:pb-20">
       <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:start-3 focus:top-3 focus:z-[2000] focus:rounded-lg focus:bg-white focus:px-4 focus:py-2 focus:font-bold">
-        Aller au contenu
+        {a11y.t('skip')}
       </a>
       <Header />
       <main id="main" className="flex-1" key={route.path}>
@@ -64,6 +68,9 @@ function Shell() {
       <Footer />
       <Toast />
       <CompareTray />
+      {/* Accessibility center (opened from the header) and the read-aloud controls. */}
+      <AccessibilityPanel />
+      <ReaderBar />
       {/* Dalila's floating launcher is on every page; it becomes the chat panel when opened. */}
       {chat.open && !onChatPage ? <ChatPanel variant="drawer" /> : <ChatLauncher />}
     </div>
@@ -73,7 +80,9 @@ function Shell() {
 export default function App() {
   return (
     <AppProvider>
-      <Shell />
+      <A11yProvider>
+        <Shell />
+      </A11yProvider>
     </AppProvider>
   );
 }

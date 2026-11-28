@@ -32,7 +32,14 @@ export default function CompareTray() {
         </div>
       )}
       <div className="flex items-center gap-2 rounded-2xl bg-afi-deep p-2 text-white shadow-lift">
-        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-start hover:bg-white/10">
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-expanded={open}
+          // On phones only the count is visible: the full sentence stays the button's name.
+          aria-label={t('compare.trayCount', { n: compare.length })}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-start hover:bg-white/10"
+        >
           <GitCompare size={18} className="shrink-0 text-afi-cyan" aria-hidden />
           <span className="min-w-0 truncate text-sm font-semibold max-md:hidden">{t('compare.trayCount', { n: compare.length })}</span>
           {/* Mobile: the sentence doesn't fit next to the button, so just the count. */}

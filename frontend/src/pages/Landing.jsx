@@ -233,7 +233,7 @@ export default function Landing() {
                 <Mic size={16} aria-hidden /> {t('chat.mic')}
               </button>
               <span className="chip bg-white/10 text-white">
-                <Volume2 size={13} aria-hidden /> ar-TN · fr-FR · en-US · de-DE · tr-TR
+                <Volume2 size={13} aria-hidden /> ar-TN · fr-FR · en-US · ar-SA
               </span>
             </div>
           </div>

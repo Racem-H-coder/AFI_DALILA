@@ -10,6 +10,7 @@ import { LANG_BY_CODE } from '../../i18n/languages';
 import DalilaAvatar from './DalilaAvatar';
 import MessageContent from './MessageContent';
 import MicConsent from './MicConsent';
+import { useA11y } from '../../a11y/A11yContext';
 
 const MAX = 500;
 const SESS_KEY = 'dalila.sessions';
@@ -83,6 +84,7 @@ function Feedback({ msg, onRate }) {
 
 export default function ChatPanel({ variant = 'drawer' }) {
   const { t, lang, chat, closeChat, clearChatContext, route } = useApp();
+  const a11y = useA11y();
   const [sessions, setSessions] = useState(loadSessions);
   const [currentId, setCurrentId] = useState(() => localStorage.getItem(CUR_KEY) || null);
   const [input, setInput] = useState('');
@@ -121,7 +123,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const voice = useVoice({
     lang: detectedLang || lang,
     onFinal: async (txt) => {
-      const sent = await sendRef.current?.(txt);
+      const sent = await sendRef.current?.(txt, { voice: true });
       if (sent === false) setInput(txt);
     },
   });
@@ -132,9 +134,16 @@ export default function ChatPanel({ variant = 'drawer' }) {
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }, [messages.length, busy, voice.interim]);
 
-  // Prefill from other pages ("Ask Dalila about this property").
+  // Prefill from other pages ("Ask Dalila about this property"), or a question
+  // passed on by the voice assistant (sent right away, answer read aloud).
+  const sentNonce = useRef(null);
   useEffect(() => {
-    if (chat.prefill) setInput(chat.prefill);
+    if (chat.send && chat.prefill) {
+      if (sentNonce.current !== chat.nonce) {
+        sentNonce.current = chat.nonce;
+        sendRef.current?.(chat.prefill, { speak: chat.speak });
+      }
+    } else if (chat.prefill) setInput(chat.prefill);
     if (chat.open) setTimeout(() => inputRef.current?.focus(), 60);
   }, [chat.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -142,8 +151,11 @@ export default function ChatPanel({ variant = 'drawer' }) {
     setSessions((all) => all.map((s) => (s.id === id ? { ...fn(s), updatedAt: Date.now() } : s)));
   }, []);
 
+  // Replies are read aloud with the chat's own toggle or the accessibility center's automatic reading.
+  const speakReplies = autoRead || a11y.settings.autoRead;
+
   const send = useCallback(
-    async (raw) => {
+    async (raw, opts = {}) => {
       const text = String(raw || '').trim().slice(0, MAX);
       if (!text || busy) return false;
       let sid = currentId;
@@ -164,6 +176,20 @@ export default function ChatPanel({ variant = 'drawer' }) {
         );
       });
       setInput('');
+      // Accessibility commands ("agrandir le texte", "lis cette page"…) run locally:
+      // never sent to the backend. Dalila confirms in the conversation (and aloud
+      // when the command was dictated or automatic reading is on).
+      const local = a11y.runCommand(text, { speak: !!opts.voice || speakReplies });
+      if (local) {
+        patchSession(sid, (s) => ({
+          ...s,
+          messages: [
+            ...s.messages,
+            { id: uid(), role: 'assistant', content: local.reply || '✓', ts: Date.now(), meta: { local: true, detected_lang: local.lang } },
+          ],
+        }));
+        return true;
+      }
       setBusy(true);
       voice.stopSpeaking();
       try {
@@ -191,7 +217,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
           },
         };
         patchSession(sid, (s) => ({ ...s, messages: [...s.messages, botMsg] }));
-        if (autoRead) voice.speak(botMsg.id, botMsg.content, { replyLang: res.detected_lang, script: res.script });
+        if (speakReplies || opts.speak) voice.speak(botMsg.id, botMsg.content, { replyLang: res.detected_lang, script: res.script });
       } catch {
         patchSession(sid, (s) => ({
           ...s,
@@ -201,7 +227,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
         setBusy(false);
       }
     },
-    [busy, currentId, session, lang, context, route.path, autoRead, voice, patchSession, t]
+    [busy, currentId, session, lang, context, route.path, speakReplies, voice, patchSession, t, a11y]
   );
   sendRef.current = send;
 
@@ -418,6 +444,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
                     {voice.ttsSupported && (
                       <button
                         type="button"
+                        data-a11y-noread
                         onClick={() =>
                           voice.speakingId === m.id
                             ? voice.stopSpeaking()
@@ -497,6 +524,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
         <button
           type="button"
           onClick={onMic}
+          data-a11y-noread
           aria-pressed={voice.listening}
           aria-label={voice.listening ? t('chat.micStop') : t('chat.mic')}
           title={voice.listening ? t('chat.micStop') : t('chat.mic')}

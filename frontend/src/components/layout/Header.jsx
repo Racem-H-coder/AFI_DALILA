@@ -3,6 +3,7 @@ import { BadgePercent, ClipboardList, GitCompare, MapPinned, Menu, X } from 'luc
 import { useApp } from '../../state/AppContext';
 import { paths } from '../../lib/router';
 import LanguageSelector from './LanguageSelector';
+import AccessibilityButton from '../../a11y/AccessibilityButton';
 
 // Main navigation: 4 investor sections. "Proximité" and the zone explorer
 // live inside "Trouver un terrain" (see LandTabs). The staff area (#/admin)
@@ -56,6 +57,8 @@ export default function Header() {
         </nav>
 
         <div className="ms-auto flex items-center gap-2">
+          {/* Accessibility center (♿), next to the language selector. */}
+          <AccessibilityButton />
           <LanguageSelector />
           <button
             type="button"

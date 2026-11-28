@@ -16,7 +16,11 @@ function load(key, fallback) {
 }
 
 export function AppProvider({ children }) {
-  const [lang, setLangState] = useState(() => load('dalila.lang', 'fr'));
+  // A language saved earlier but no longer offered falls back to French.
+  const [lang, setLangState] = useState(() => {
+    const saved = load('dalila.lang', 'fr');
+    return LANG_BY_CODE[saved] ? saved : 'fr';
+  });
   const [route, setRoute] = useState(readRoute);
   // Comparison: zones and lots, no limit (see src/lib/compareItems.js).
   const [compare, setCompare] = useState(() => migrate(load('dalila.compare', [])));
@@ -75,9 +79,15 @@ export function AppProvider({ children }) {
   const removeCompare = useCallback((key) => setCompare((c) => c.filter((x) => x.key !== key)), []);
   const clearCompare = useCallback(() => setCompare([]), []);
 
-  /** Open Dalila. `context` = selected property (passed as `contexte` to the backend). */
+  /**
+   * Open Dalila. `context` = selected property (passed as `contexte` to the backend).
+   * `send`: send `prefill` right away; `speak`: read that answer aloud (voice assistant).
+   */
   const openChat = useCallback((opts = {}) => {
-    setChat((s) => ({ open: true, context: opts.context ?? s.context, prefill: opts.prefill ?? null, nonce: s.nonce + 1 }));
+    setChat((s) => ({
+      open: true, context: opts.context ?? s.context, prefill: opts.prefill ?? null,
+      send: !!opts.send, speak: !!opts.speak, nonce: s.nonce + 1,
+    }));
   }, []);
   const closeChat = useCallback(() => setChat((s) => ({ ...s, open: false })), []);
   const clearChatContext = useCallback(() => setChat((s) => ({ ...s, context: null })), []);

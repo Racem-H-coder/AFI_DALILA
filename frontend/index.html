@@ -27,8 +27,48 @@
         });
       })();
     </script>
+    <script>
+      // Accessibility preferences (src/a11y/settings.js) applied before the app
+      // starts, so a refresh shows the adapted page from the first frame.
+      (function () {
+        try {
+          var s = JSON.parse(localStorage.getItem('dalila.a11y') || 'null');
+          if (!s) return;
+          var r = document.documentElement;
+          ['strongText', 'bigCursor', 'highlightClickables', 'highlightLinks', 'readableFont', 'lineSpacing', 'readingMode', 'strongFocus'].forEach(function (k) {
+            if (s[k]) r.classList.add('a11y-' + k);
+          });
+          var scale = Math.min(200, Math.max(100, Number(s.textScale) || 100)) / 100;
+          if (scale > 1) {
+            r.classList.add('a11y-text-scaled');
+            r.style.setProperty('--a11y-scale', String(scale));
+            r.style.setProperty('--a11y-scale-h', String(1 + (scale - 1) / 2));
+          }
+          if (s.contrast && s.contrast !== 'none') r.setAttribute('data-a11y-contrast', s.contrast);
+          if (s.colorBlind && s.colorBlind !== 'none') r.setAttribute('data-a11y-cb', s.colorBlind);
+          var f = [];
+          if (s.contrast === 'high') f.push('contrast(1.18) saturate(1.15)');
+          if (s.colorBlind && s.colorBlind !== 'none') f.push('url(#a11y-cb-' + s.colorBlind + ')');
+          if (f.length) r.style.filter = f.join(' ');
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-afi-ice text-slate-900 antialiased">
+    <!-- Color corrections of the accessibility center (daltonization matrices: the
+         colors a person with protanopia / deuteranopia / tritanopia cannot tell
+         apart are shifted toward colors they can see). -->
+    <svg aria-hidden="true" focusable="false" width="0" height="0" style="position: absolute">
+      <filter id="a11y-cb-protanopia" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="1 0 0 0 0  0.4789 0.4769 0.0442 0 0  0.5973 -0.6887 1.0914 0 0  0 0 0 1 0" />
+      </filter>
+      <filter id="a11y-cb-deuteranopia" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="1 0 0 0 0  0.1628 0.7250 0.1122 0 0  0.4547 -0.6454 1.1907 0 0  0 0 0 1 0" />
+      </filter>
+      <filter id="a11y-cb-tritanopia" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="0.7412 -0.4072 0.6660 0 0  0.0751 0.5852 0.3397 0 0  0 0 1 0 0  0 0 0 1 0" />
+      </filter>
+    </svg>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

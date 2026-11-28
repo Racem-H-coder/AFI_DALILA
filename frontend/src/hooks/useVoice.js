@@ -232,9 +232,14 @@ export function useVoice({ lang, onFinal }) {
     [lang, stopSpeaking]
   );
 
+  // On unmount, stop only what this hook started (other readings on the page,
+  // such as the accessibility center's, keep going).
+  const speakingRef = useRef(null);
+  speakingRef.current = speakingId;
   useEffect(() => () => {
     recRef.current?.abort?.();
-    window.speechSynthesis?.cancel();
+    if (audioRef.current) audioRef.current.pause();
+    if (speakingRef.current) window.speechSynthesis?.cancel();
   }, []);
 
   return {
