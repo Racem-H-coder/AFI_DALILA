@@ -11,6 +11,7 @@ import DalilaAvatar from './DalilaAvatar';
 import MessageContent from './MessageContent';
 import MicConsent from './MicConsent';
 import { useA11y } from '../../a11y/A11yContext';
+import { useDraggableWindow } from '../../hooks/useDraggableWindow';
 
 const MAX = 500;
 const SESS_KEY = 'dalila.sessions';
@@ -96,6 +97,8 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const listRef = useRef(null);
   const inputRef = useRef(null);
   const sendRef = useRef(null);
+  // The floating window can be moved by its header (not the full-page chat).
+  const win = useDraggableWindow({ enabled: variant === 'drawer', storageKey: 'dalila.chatPos' });
 
   const session = useMemo(() => sessions.find((s) => s.id === currentId) || null, [sessions, currentId]);
   const messages = session?.messages || [];
@@ -288,9 +291,13 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const pastSessions = sessions.filter((s) => s.messages.length > 0);
 
   return (
-    <section className={shell} role={isDrawer ? 'dialog' : 'region'} aria-label="Dalila" aria-modal={isDrawer || undefined}>
-      {/* Header */}
-      <header className="relative flex items-center gap-3 overflow-hidden bg-gradient-to-r from-afi-deep to-afi-blue px-4 py-3 text-white sm:rounded-t-3xl">
+    <section ref={win.ref} style={win.style} className={shell} role={isDrawer ? 'dialog' : 'region'} aria-label="Dalila" aria-modal={isDrawer || undefined}>
+      {/* Header (also the handle to move the floating window with the mouse) */}
+      <header
+        {...win.handleProps}
+        title={isDrawer ? t('chat.dragHint') : undefined}
+        className={`relative flex touch-none items-center gap-3 overflow-hidden bg-gradient-to-r from-afi-deep to-afi-blue px-4 py-3 text-white sm:rounded-t-3xl ${win.handleClass}`}
+      >
         {/* Animated Dalila: her expression follows the conversation. */}
         <DalilaAvatar
           size={44}

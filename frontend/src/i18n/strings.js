@@ -177,6 +177,7 @@ const fr = {
 
   'chat.title': 'Dalila',
   'chat.subtitle': 'Conseillère IA · AFI',
+  'chat.dragHint': 'Faites glisser pour déplacer · double-clic pour remettre en place',
   'chat.placeholder': 'Écrivez votre question…',
   'chat.send': 'Envoyer',
   'chat.new': 'Nouvelle conversation',
@@ -581,6 +582,7 @@ const en = {
   'footer.disclaimer': 'ESPRIT × AFI hackathon prototype. Data shown in demo mode is fictitious and is not an offer.',
   'footer.links': 'Links',
   'chat.subtitle': 'AI advisor · AFI',
+  'chat.dragHint': 'Drag to move · double-click to put it back',
   'chat.placeholder': 'Type your question…',
   'chat.send': 'Send',
   'chat.new': 'New conversation',
@@ -974,6 +976,7 @@ const ar = {
   'footer.links': 'روابط',
   'chat.title': 'دليلة',
   'chat.subtitle': 'مستشارة ذكية · الوكالة',
+  'chat.dragHint': 'اسحب للتحريك · انقر مرتين للعودة إلى المكان الأصلي',
   'chat.placeholder': 'اكتب سؤالك…',
   'chat.send': 'إرسال',
   'chat.new': 'محادثة جديدة',
