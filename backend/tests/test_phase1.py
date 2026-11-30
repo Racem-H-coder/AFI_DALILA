@@ -50,7 +50,12 @@ def main() -> None:
     print("\n=== 3. TEST search_lots: Near port + Regional Development Zone ===")
     res_port = search_lots(near_commodity="port", dev_regional_only=True, limit=5)
     assert res_port["total_zones_matched"] > 0
-    assert all(z["zone_devReg"] == 1 and z["incentives"]["max_land_subsidy_pct"] == 85 for z in res_port["zones"])
+    assert all(
+        z["zone_devReg"] == 1
+        and z["incentives"]["max_land_subsidy_pct"] is None
+        and "tia.gov.tn" in (z["incentives"].get("source_url") or "")
+        for z in res_port["zones"]
+    )
     print(f"  PASS: {res_port['total_zones_matched']} regional dev zones near port | top={res_port['zones'][0]['zone_name_fr']} ({res_port['zones'][0]['prix_m2_dt']} DT/m²)")
 
     print("\n=== 4. TEST search_lots: Regroupement de lots (min_surface=15000 in Manouba / Kalaat El Andalous) ===")
@@ -71,7 +76,7 @@ def main() -> None:
     cost_dr = estimate_lot_cost(930919, 3000)   # Ghriba Sfax (32 DT/m², devReg=1)
     cost_gt = estimate_lot_cost(930209, 3000)   # MGHIRA III (100 DT/m², devReg=0)
     assert cost_dr["found"] and cost_dr["prix_unitaire_dt_m2"] == 32.0 and cost_dr["cout_total_estime_dt"] == 96000.0
-    assert cost_dr["is_dev_regional"] is True and "85 %" in cost_dr["subsidy_note_fr"]
+    assert cost_dr["is_dev_regional"] is True and "travaux d'infrastructure" in cost_dr["subsidy_note_fr"] and "tia.gov.tn" in cost_dr["subsidy_note_fr"]
     assert cost_gt["found"] and cost_gt["prix_unitaire_dt_m2"] == 100.0 and cost_gt["cout_total_estime_dt"] == 300000.0
     assert cost_gt["is_dev_regional"] is False
     print(f"  PASS: Ghriba Sfax 3000m² = {cost_dr['cout_total_estime_dt']:,.0f} DT (devReg=True, APII note included)")

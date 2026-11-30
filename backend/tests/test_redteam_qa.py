@@ -152,7 +152,7 @@ def test_corpus_incomplete_words(api, message, need):
     elif need in {"qualify", "clarify", "surface"}:
         assert clarification(b), "Needs a useful guided question with buttons"
     elif need == "subsidy":
-        assert clarification(b) or ("85" in b["message"] and re.search(r"jusqu|up to|تصل|7atta", b["message"], re.I)), "Lost subsidy intent or unconditional percentage"
+        assert clarification(b) or ("85" in b["message"] and re.search(r"tia|zone\s*1|zone\s*2|jusqu|up to|تصل|7atta", b["message"], re.I)), "Lost subsidy intent or unconditional percentage"
     elif need == "port":
         assert clarification(b) or (b["zones"] and all(any(c["type"] == "port" for c in z.get("commodities", [])) for z in b["zones"])), "Port intent not handled"
 
@@ -425,6 +425,7 @@ def test_learning_real_two_session_publish_then_rollback(api, learning_isolation
 
 def test_learning_rollback_keeps_later_independent_addition(api, learning_isolation):
     seed_logs("vruzankel", ["qa_session_a", "qa_session_b"])
+    seed_logs("qombrixut", ["qa_session_a", "qa_session_b"])
     one, two = candidate("vruzankel"), candidate("qombrixut")
     _, a = request(api, "/api/learning/run", {"candidates": [one]}, headers={"X-AFI-Admin-Token": "qa_staff_token_123"})
     _, b = request(api, "/api/learning/run", {"candidates": [two]}, headers={"X-AFI-Admin-Token": "qa_staff_token_123"})
@@ -436,6 +437,8 @@ def test_learning_rollback_keeps_later_independent_addition(api, learning_isolat
 
 
 def test_pii_is_removed_before_llm_request(api, monkeypatch):
+    # The LLM rewrite path is opt-in (CHAT_REWRITE_ENABLED); this test exercises that path.
+    monkeypatch.setattr(settings, "chat_rewrite_enabled", True)
     captured = []
     monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(settings, "ollama_model_tn", "audit_remote_derja")
@@ -686,6 +689,10 @@ def test_learning_publication_improves_chat_intent(api, learning_isolation):
 
 
 def test_sources_reads_pdf_content_instead_of_binary_text(api, monkeypatch):
+    # Fixture-only: the HTTP response is mocked, so DNS must also be deterministic.
+    import socket
+    monkeypatch.setattr(sources.socket, "getaddrinfo", lambda *a, **k:
+        [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))])
     from backend.services.pdf_gen import generate_predossier_pdf
     pdf = generate_predossier_pdf("AUDIT_PDF_TEXT_NEEDLE")
     class FakeClient:
@@ -703,12 +710,30 @@ def test_sources_reads_pdf_content_instead_of_binary_text(api, monkeypatch):
 
 
 def test_non_llm_provider_selection_remains_usable(api, monkeypatch):
-    monkeypatch.setattr(settings,"llm_provider","gemini")
-    b = chat(api,"Bonjour, je cherche un terrain à Sfax")
-    assert b["provider"].startswith("gemini"), "Configured Gemini provider is silently disabled; settings do not switch the actual engine"
+    # The LLM rewrite path is opt-in (CHAT_REWRITE_ENABLED); this test exercises that path.
+    monkeypatch.setattr(settings, "chat_rewrite_enabled", True)
+    # Exercise the actual Gemini adapter with a mock SDK response and synthetic key.
+    # No credential-dependent request is made, and simply returning a provider label cannot pass.
+    from google import genai
+    called = []
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            called.append(kwargs)
+            base = kwargs["contents"].split("Verified AFI facts:", 1)[1]
+            price = re.search(r"(\d+(?:\.\d+)?)\s*DT/m[²2]", base).group(1)
+            return SimpleNamespace(text=f"Le tarif indicatif de la première zone est de {price} DT/m².")
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "synthetic_audit_key")
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: SimpleNamespace(models=FakeModels()))
+    b = chat(api, "Bonjour, je cherche un terrain à Sfax")
+    evidence("gemini_adapter", called=bool(called), model=called[0]["model"] if called else None, real_network=False)
+    assert called and called[0]["model"] == settings.gemini_model
+    assert b["provider"].startswith("gemini"), "Configured Gemini adapter was not actually used"
 
 
 def test_llm_transport_timeout_has_clean_text_fallback(api, monkeypatch):
+    # The LLM rewrite path is opt-in (CHAT_REWRITE_ENABLED); this test exercises that path.
+    monkeypatch.setattr(settings, "chat_rewrite_enabled", True)
     import httpx
     class OfflineClient:
         def __init__(self,**kw): pass

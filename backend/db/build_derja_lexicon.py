@@ -1,35 +1,85 @@
-"""Build compact Tunisian Derja / Arabizi lexicon (data/derja_lexicon.json).
+"""Build reproducible, provenance-tracked, license-safe Tunisian Derja / Arabizi lexicon (data/derja_lexicon.json).
 
-Automatically downloads lightweight open-source Tunisian Derja & Arabizi corpora
-(with graceful fallback if any remote host is unreachable):
-  1. eligugliotta/tarc (GitHub — Tunisian Arabish <-> Arabic CODA pairs)
-  2. Dhiadev-tn/tunisian-darija-english (HuggingFace — Tunisian Derja + Arabizi phrases)
-  3. rabeeeehh/arabizi-kit-corpus (HuggingFace — Arabizi <-> Arabic pairs, bounded sample)
-
-Merges downloaded entries with the curated AFI Industrial & Real-Estate Derja Pack
-(~300 high-precision terms) into compact data/derja_lexicon.json (< 2 MB).
+Dataset Provenance & License Audit Policy:
+  - Default production profile ('production_curated') ships ONLY first-party reviewed AFI domain entries
+    (curated_afi_pack, revision 2.0.0) with full per-entry provenance (source, license, revision, sense,
+    context, allowed_use, alternatives).
+  - Unapproved / non-commercial / unverified-upstream datasets are STRICTLY EXCLUDED from the production artifact:
+      * Dhiadev-tn/tunisian-darija-english -> REJECTED (CC-BY-NC-SA-4.0; ALL entries purged)
+      * eligugliotta/tarc                  -> RESTRICTED (CC-BY-NC-SA-4.0; excluded from production)
+      * jlassi1/Machine_Translation_Derjja_English -> REJECTED (scraped from Derja.Ninja; unverified upstream terms)
+      * rabeeeehh/arabizi-kit-corpus       -> REJECTED (unverified upstream provenance)
+  - Rebuilds deterministically from clean approved inputs (never mutating prior mixed JSON), computes a
+    deterministic SHA-256 content_hash, and snapshots prior artifacts in data/lexicon_versions/ for rollback.
 """
 
 from __future__ import annotations
 
-import csv
-import io
+import argparse
+import hashlib
 import json
 import re
-import sys
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 ROOT = Path(__file__).resolve().parents[2]
 OUT_PATH = ROOT / "data" / "derja_lexicon.json"
+VERSIONS_DIR = ROOT / "data" / "lexicon_versions"
+
+LEXICON_SCHEMA_VERSION = "2.0.0"
+CURATED_REVISION = "afi-curated-2026.11.28-r2"
+
+DATASET_AUDIT_REGISTRY: dict[str, dict[str, str]] = {
+    "curated_afi_pack": {
+        "status": "approved",
+        "license": "first_party_afi_dalila",
+        "revision": CURATED_REVISION,
+        "allowed_use": "production",
+        "reason": "First-party curated AFI industrial real-estate & investor Derja lexicon.",
+    },
+    "Dhiadev-tn/tunisian-darija-english": {
+        "status": "rejected",
+        "license": "CC-BY-NC-SA-4.0",
+        "revision": "excluded",
+        "allowed_use": "none",
+        "reason": "Non-commercial share-alike license; all prior entries purged.",
+    },
+    "eligugliotta/tarc": {
+        "status": "restricted_nc_pending_review",
+        "license": "CC-BY-NC-SA-4.0",
+        "revision": "excluded",
+        "allowed_use": "research_only_excluded_from_production",
+        "reason": "Non-commercial share-alike license; kept out of production artifact.",
+    },
+    "jlassi1/Machine_Translation_Derjja_English": {
+        "status": "rejected",
+        "license": "unverified_upstream_scrape",
+        "revision": "excluded",
+        "allowed_use": "none",
+        "reason": "Scraped from Derja.Ninja without verified upstream reuse permissions.",
+    },
+    "rabeeeehh/arabizi-kit-corpus": {
+        "status": "rejected",
+        "license": "unverified_upstream",
+        "revision": "excluded",
+        "allowed_use": "none",
+        "reason": "Unverified upstream provenance and noisy alignment.",
+    },
+}
 
 ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 CLEAN_ARABIZI_RE = re.compile(r"^[a-z0-9' -]{2,32}$")
 CLEAN_ARABIC_RE = re.compile(r"^[\u0600-\u06FF\s]{2,40}$")
+
+# Unspecified-location placeholders (NEVER mapped to real zones!)
+UNSPECIFIED_LOCATION_PLACEHOLDERS: list[dict[str, str]] = [
+    {"arabizi": "lfoulaneya", "ar": "الفلانية", "sense": "unspecified_location_placeholder", "context": "clarify_location"},
+    {"arabizi": "el foulaneya", "ar": "الفلانية", "sense": "unspecified_location_placeholder", "context": "clarify_location"},
+    {"arabizi": "blasa lfoulaneya", "ar": "البلاصة الفلانية", "sense": "unspecified_location_placeholder", "context": "clarify_location"},
+]
 
 # ---------------------------------------------------------------------------
 # Curated AFI Industrial & Real-Estate Derja Pack (highest priority)
@@ -39,27 +89,27 @@ CURATED_AFI_PACK: list[tuple[str, str, str, str]] = [
     # --- Land, plots & units ---
     ("9at3a", "قطعة", "lot terrain industriel", "land"),
     ("gat3a", "قطعة", "lot terrain industriel", "land"),
+    ("kat3a", "قطعة", "lot terrain industriel", "land"),
+    ("9t3a", "قطعة", "lot terrain industriel", "land"),
     ("9at3et", "قطعة", "lot terrain industriel", "land"),
     ("9at3a ardh", "قطعة أرض", "lot terrain industriel", "land"),
     ("gat3a ardh", "قطعة أرض", "lot terrain industriel", "land"),
     ("ardh", "أرض", "terrain industriel", "land"),
     ("ard", "أرض", "terrain industriel", "land"),
     ("ardh sina3iya", "أرض صناعية", "terrain industriel", "land"),
+    ("bo93a", "بقعة", "lot terrain industriel", "land"),
     ("blasa", "بلاصة", "terrain zone industrielle", "land"),
+    ("blsa", "بلاصة", "terrain zone industrielle", "land"),
     ("blassa", "بلاصة", "terrain zone industrielle", "land"),
     ("blays", "بلايص", "zones industrielles", "land"),
     ("ma9sem", "مقسم", "lot industriel", "land"),
+    ("m9assam", "مقسم", "lot industriel", "land"),
     ("ma9asem", "مقاسم", "lots industriels", "land"),
     ("manta9a sina3iya", "منطقة صناعية", "zone industrielle", "land"),
     ("zona", "منطقة صناعية", "zone industrielle", "land"),
     ("mitrou", "متر", "m²", "unit"),
     ("mitro", "متر", "m²", "unit"),
     ("mitrouet", "متر", "m²", "unit"),
-    ("melyoun", "مليون", "1000 DT", "unit"),
-    ("malyoun", "مليون", "1000 DT", "unit"),
-    ("mlayen", "ملايين", "1000 DT", "unit"),
-    ("melyar", "مليار", "1000000 DT", "unit"),
-    ("malyar", "مليار", "1000000 DT", "unit"),
     ("nos hektar", "نص هكتار", "5000 m²", "unit"),
     ("noss hektar", "نص هكتار", "5000 m²", "unit"),
     ("nous hektar", "نص هكتار", "5000 m²", "unit"),
@@ -70,9 +120,14 @@ CURATED_AFI_PACK: list[tuple[str, str, str, str]] = [
     ("sghir", "صغير", "petit", "land"),
     ("9rib", "قريب", "près de", "proximity"),
     ("9riba", "قريبة", "près de", "proximity"),
+    ("ba7dha", "بحذا", "près de", "proximity"),
+    ("bjanb", "بجنب", "près de", "proximity"),
+    ("janb", "جنب", "près de", "proximity"),
+    ("9oddem", "قدام", "près de", "proximity"),
     ("b3id", "بعيد", "loin de", "proximity"),
     ("b3ida", "بعيدة", "loin de", "proximity"),
     ("mina", "ميناء", "port", "proximity"),
+    ("bort", "ميناء", "port", "proximity"),
     ("matar", "مطار", "aéroport", "proximity"),
     ("tri9 sayara", "طريق سيارة", "autoroute", "proximity"),
     ("otourout", "أوتوروت", "autoroute", "proximity"),
@@ -104,9 +159,10 @@ CURATED_AFI_PACK: list[tuple[str, str, str, str]] = [
     ("tetkallef", "تتكلف", "coût estimation", "price"),
     ("taklfa", "تكلفة", "coût estimation", "price"),
     ("b1 prix", "بسوم باهي", "bon prix", "price"),
-    ("flous", "فلوس", "budget financement", "price"),
+    ("flous", "فلوس", "budget", "price"),
     ("mizaniya", "ميزانية", "budget", "price"),
     ("ras mel", "راس مال", "budget capital", "price"),
+    ("9dh", "قداش", "combien prix", "price"),
     ("dinar", "دينار", "DT", "unit"),
     # --- Sectors & industrial activities ---
     ("ma3sret zit", "معصرة زيت", "huilerie", "sector"),
@@ -160,6 +216,7 @@ CURATED_AFI_PACK: list[tuple[str, str, str, str]] = [
     ("frigo", "فريغو", "entrepôt frigorifique", "sector"),
     ("fela7a", "فلاحة", "agricole APIA", "sector"),
     ("fila7a", "فلاحة", "agricole APIA", "sector"),
+    ("flaha", "فلاحة", "agricole APIA", "sector"),
     # --- Services, finance & procedures ---
     ("banka", "بنكة", "banque hypothèque", "service"),
     ("bnka", "بنكة", "banque hypothèque", "service"),
@@ -214,7 +271,10 @@ CURATED_AFI_PACK: list[tuple[str, str, str, str]] = [
     ("ajal", "أجل", "délai", "service"),
     ("délai", "أجل", "délai", "service"),
     ("wa9tech", "وقتاش", "quand délai", "service"),
+    ("wa9teh", "وقتاش", "quand délai", "service"),
+    ("9addeh yo93ed", "قداش يقعد", "combien de temps délai", "service"),
     # --- Questions, greetings, connectors & verbs ---
+    ("slm", "سلام", "bonjour", "greeting"),
     ("marhba", "مرحبا", "bonjour", "greeting"),
     ("mar7ba", "مرحبا", "bonjour", "greeting"),
     ("3aslema", "عسلامة", "bonjour", "greeting"),
@@ -245,23 +305,53 @@ CURATED_AFI_PACK: list[tuple[str, str, str, str]] = [
     ("fama", "فما", "il y a disponible", "question"),
     ("fammech", "فماش", "y a-t-il disponible", "question"),
     ("famech", "فماش", "y a-t-il disponible", "question"),
+    ("famechi", "فماشي", "y a-t-il disponible", "question"),
+    ("fammachi", "فماشي", "y a-t-il disponible", "question"),
+    ("fms", "فماش", "y a-t-il disponible", "question"),
     ("mafamech", "مافماش", "pas disponible", "question"),
+    ("chfamma", "شفما", "qu'y a-t-il disponible", "question"),
+    ("chna3mel", "شنعمل", "que faire procédure", "question"),
+    ("chyelzem", "شيلزم", "que faut-il documents", "question"),
+    ("chyelzemni", "شيلزمني", "que me faut-il documents", "question"),
+    ("chmatloub", "شمطلوب", "pièces requises documents", "question"),
     ("najem", "نجم", "puis-je possible", "verb"),
     ("najjem", "نجم", "puis-je possible", "verb"),
     ("tnajem", "تنجم", "peux-tu", "verb"),
     ("tnajjem", "تنجم", "peux-tu", "verb"),
     ("n7eb", "نحب", "je veux", "verb"),
     ("nheb", "نحب", "je veux", "verb"),
+    ("n7b", "نحب", "je veux", "verb"),
     ("t7eb", "تحب", "tu veux", "verb"),
     ("7achti", "حاجتي", "j'ai besoin", "verb"),
     ("hachti", "حاجتي", "j'ai besoin", "verb"),
+    ("7chti", "حاجتي", "j'ai besoin", "verb"),
     ("3andi", "عندي", "j'ai", "verb"),
+    ("3ndi", "عندي", "j'ai", "verb"),
     ("andi", "عندي", "j'ai", "verb"),
     ("ma3andich", "ماعنديش", "je n'ai pas", "verb"),
     ("ma 3andich", "ماعنديش", "je n'ai pas", "verb"),
     ("nlawej", "نلوج", "je cherche", "verb"),
     ("nlawaj", "نلوج", "je cherche", "verb"),
+    ("nfarkes", "نفركس", "je cherche", "verb"),
+    ("ndawer", "ندور", "je cherche", "verb"),
     ("nechri", "نشري", "acheter", "verb"),
+    ("ne5ou", "ناخو", "acheter obtenir", "verb"),
+    ("9aren", "قارن", "comparer", "verb"),
+    ("9arenli", "قارنلي", "comparer", "verb"),
+    ("9aren binethom", "قارن بيناتهم", "comparer les deux", "verb"),
+    ("far9", "فرق", "différence comparer", "question"),
+    ("a7sen", "أحسن", "meilleur", "connector"),
+    ("5ir", "خير", "meilleur", "connector"),
+    ("khir", "خير", "meilleur", "connector"),
+    ("el oula", "الأولى", "la première", "connector"),
+    ("el thenya", "الثانية", "la deuxième", "connector"),
+    ("tji", "تجي", "convient possible", "verb"),
+    ("temchi", "تمشي", "convient possible", "verb"),
+    ("yetsir", "يصير", "possible autorisé", "verb"),
+    ("ysir", "يصير", "possible autorisé", "verb"),
+    ("mer5es", "مرخص", "autorisé permis", "service"),
+    ("masmou7", "مسموح", "autorisé permis", "service"),
+    ("mamnou3", "ممنوع", "interdit", "service"),
     ("n7ot", "نحط", "installer", "verb"),
     ("n7ott", "نحط", "installer", "verb"),
     ("na3mel", "نعمل", "faire créer", "verb"),
@@ -437,9 +527,13 @@ CURATED_ARABIC_DERJA: dict[str, str] = {
     "زادة": "aussi",
     "موش": "pas",
     "ولا": "ou",
+    "مغرة": "Mghira",
+    "بقعة": "lot terrain industriel",
+    "نفركس": "je cherche",
+    "بحذا": "près de",
+    "فماشي": "y a-t-il disponible",
     "نص هكتار": "5000 m²",
-    "مليون": "1000 DT",
-    "فلوس": "budget financement",
+    "فلوس": "budget",
     "بنكة": "banque hypothèque",
     "كريدي": "crédit bancaire hypothèque",
     "قرض": "crédit bancaire hypothèque",
@@ -461,230 +555,73 @@ def _clean_arabic(s: str) -> str:
     return s
 
 
-def fetch_tarc(client: httpx.Client, max_pairs: int = 1800) -> list[tuple[str, str]]:
-    """Fetch Tunisian Arabish <-> Arabic CODA pairs from eligugliotta/tarc on GitHub."""
-    pairs: list[tuple[str, str]] = []
-    # Try known TARC raw files on GitHub (master / main)
-    candidate_urls = [
-        "https://raw.githubusercontent.com/eligugliotta/tarc/master/TARC_v1.0.tsv",
-        "https://raw.githubusercontent.com/eligugliotta/tarc/main/TARC_v1.0.tsv",
-        "https://raw.githubusercontent.com/eligugliotta/tarc/master/tarc.tsv",
-        "https://raw.githubusercontent.com/eligugliotta/tarc/main/tarc.tsv",
-        "https://raw.githubusercontent.com/eligugliotta/tarc/master/data/TARC.tsv",
-    ]
-    # Also query GitHub repo tree API to discover exact tsv/csv filename
-    try:
-        r = client.get("https://api.github.com/repos/eligugliotta/tarc/git/trees/master?recursive=1", timeout=10.0)
-        if r.status_code != 200:
-            r = client.get("https://api.github.com/repos/eligugliotta/tarc/git/trees/main?recursive=1", timeout=10.0)
-        if r.status_code == 200:
-            tree = r.json().get("tree", [])
-            branch = "master" if "/master" in str(r.url) else "main"
-            for item in tree:
-                p = item.get("path", "")
-                if p.lower().endswith((".tsv", ".csv", ".txt")) and "readme" not in p.lower() and "license" not in p.lower():
-                    candidate_urls.insert(0, f"https://raw.githubusercontent.com/eligugliotta/tarc/{branch}/{p}")
-    except Exception:
-        pass
-
-    seen = set()
-    for url in candidate_urls[:6]:
-        if len(pairs) >= max_pairs:
-            break
-        try:
-            resp = client.get(url, timeout=12.0)
-            if resp.status_code != 200 or len(resp.text) < 50:
-                continue
-            delim = "\t" if "\t" in resp.text[:500] else ","
-            reader = csv.reader(io.StringIO(resp.text), delimiter=delim)
-            for row in reader:
-                if len(pairs) >= max_pairs:
-                    break
-                if len(row) < 2:
-                    continue
-                lat_cand = ""
-                ar_cand = ""
-                for cell in row[:6]:
-                    c = cell.strip()
-                    if not c:
-                        continue
-                    if not lat_cand and LATIN_RE.search(c) and not ARABIC_RE.search(c):
-                        lat_cand = _clean_latin(c)
-                    elif not ar_cand and ARABIC_RE.search(c) and not LATIN_RE.search(c):
-                        ar_cand = _clean_arabic(c)
-                if lat_cand and ar_cand and CLEAN_ARABIZI_RE.match(lat_cand) and CLEAN_ARABIC_RE.match(ar_cand):
-                    if len(lat_cand.split()) <= 2 and len(ar_cand.split()) <= 2 and lat_cand not in seen:
-                        seen.add(lat_cand)
-                        pairs.append((lat_cand, ar_cand))
-        except Exception:
-            continue
-    return pairs
+def _compute_content_hash(payload: dict[str, Any]) -> str:
+    """Deterministic SHA-256 hash over lexicon content (excluding volatile built_at timestamp)."""
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def fetch_hf_rows(client: httpx.Client, dataset: str, max_rows: int = 500) -> list[dict[str, Any]]:
-    """Fetch bounded rows from HuggingFace Datasets Server API."""
-    rows: list[dict[str, Any]] = []
-    # First discover valid config & split
-    config, split = "default", "train"
-    try:
-        sr = client.get(
-            "https://datasets-server.huggingface.co/splits",
-            params={"dataset": dataset},
-            timeout=10.0,
-        )
-        if sr.status_code == 200:
-            splits = sr.json().get("splits", [])
-            if splits:
-                config = splits[0].get("config", "default")
-                split = splits[0].get("split", "train")
-    except Exception:
-        pass
-
-    offset = 0
-    page_size = 100
-    while offset < max_rows:
-        try:
-            r = client.get(
-                "https://datasets-server.huggingface.co/rows",
-                params={"dataset": dataset, "config": config, "split": split, "offset": offset, "length": page_size},
-                timeout=12.0,
-            )
-            if r.status_code != 200:
-                break
-            batch = r.json().get("rows", [])
-            if not batch:
-                break
-            for item in batch:
-                if isinstance(item, dict) and isinstance(item.get("row"), dict):
-                    rows.append(item["row"])
-            if len(batch) < page_size:
-                break
-            offset += page_size
-        except Exception:
-            break
-    return rows
+def _snapshot_existing_lexicon(out_path: Path, versions_dir: Path) -> str | None:
+    """Save a rollback snapshot of the existing lexicon before overwriting."""
+    if not out_path.exists():
+        return None
+    versions_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    snap_path = versions_dir / f"derja_lexicon_{ts}.json"
+    shutil.copy2(out_path, snap_path)
+    return str(snap_path)
 
 
-def extract_pairs_from_hf_rows(rows: list[dict[str, Any]], max_pairs: int = 1200) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Extract (arabizi -> arabic) and (arabizi -> en/fr) clean short entries from HF rows."""
-    ar_pairs: list[tuple[str, str]] = []
-    en_pairs: list[tuple[str, str]] = []
-    seen_ar = set()
-    seen_en = set()
-
-    for row in rows:
-        vals = {k.lower(): str(v).strip() for k, v in row.items() if isinstance(v, str) and v.strip()}
-        if not vals:
-            continue
-        arabizi = ""
-        arabic = ""
-        english = ""
-        for k, v in vals.items():
-            if any(x in k for x in ("arabizi", "latin", "darija", "tunisian", "tun", "src", "input")):
-                if LATIN_RE.search(v) and not ARABIC_RE.search(v) and not arabizi:
-                    arabizi = v
-                elif ARABIC_RE.search(v) and not arabic:
-                    arabic = v
-            elif any(x in k for x in ("arab", "coda", "tgt", "output", "ar")):
-                if ARABIC_RE.search(v) and not arabic:
-                    arabic = v
-            elif any(x in k for x in ("eng", "en", "fr", "trans")):
-                if LATIN_RE.search(v) and not ARABIC_RE.search(v) and not english:
-                    english = v
-
-        # Fallback: classify by script if column names were generic
-        if not arabizi or (not arabic and not english):
-            for v in vals.values():
-                if ARABIC_RE.search(v) and not arabic:
-                    arabic = v
-                elif LATIN_RE.search(v) and not ARABIC_RE.search(v):
-                    if not arabizi:
-                        arabizi = v
-                    elif not english and v != arabizi:
-                        english = v
-
-        # Word-aligned extraction when sentence lengths match closely, plus short phrases
-        if arabizi and arabic:
-            lat_toks = [_clean_latin(t) for t in arabizi.split()]
-            ar_toks = [_clean_arabic(t) for t in arabic.split()]
-            if len(lat_toks) <= 2 and len(ar_toks) <= 2:
-                lk = _clean_latin(arabizi)
-                ak = _clean_arabic(arabic)
-                if CLEAN_ARABIZI_RE.match(lk) and CLEAN_ARABIC_RE.match(ak) and lk not in seen_ar:
-                    seen_ar.add(lk)
-                    ar_pairs.append((lk, ak))
-            elif len(lat_toks) == len(ar_toks) and 1 <= len(lat_toks) <= 12:
-                for lt, at in zip(lat_toks, ar_toks):
-                    if len(ar_pairs) >= max_pairs:
-                        break
-                    if CLEAN_ARABIZI_RE.match(lt) and CLEAN_ARABIC_RE.match(at) and lt not in seen_ar:
-                        seen_ar.add(lt)
-                        ar_pairs.append((lt, at))
-
-        if arabizi and english and len(en_pairs) < max_pairs:
-            lk = _clean_latin(arabizi)
-            ek = _clean_latin(english)
-            if CLEAN_ARABIZI_RE.match(lk) and 1 <= len(lk.split()) <= 3 and 1 <= len(ek.split()) <= 4 and lk not in seen_en:
-                seen_en.add(lk)
-                en_pairs.append((lk, ek))
-
-    return ar_pairs[:max_pairs], en_pairs[:max_pairs]
+def rollback_lexicon(snapshot_path: Path, out_path: Path = OUT_PATH) -> dict[str, Any]:
+    """Restore data/derja_lexicon.json atomically from a verified rollback snapshot."""
+    if not snapshot_path.exists():
+        raise FileNotFoundError(f"Lexicon snapshot not found: {snapshot_path}")
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    shutil.move(str(tmp_path), str(out_path))
+    return data.get("metadata", {})
 
 
-def build_lexicon() -> dict[str, Any]:
+def build_lexicon(
+    *,
+    out_path: Path = OUT_PATH,
+    versions_dir: Path = VERSIONS_DIR,
+    save_snapshot: bool = True,
+) -> dict[str, Any]:
+    """Build deterministic, provenance-tracked production lexicon strictly from approved first-party inputs."""
     arabizi_to_ar: dict[str, str] = {}
     arabizi_to_canonical: dict[str, str] = {}
     arabic_derja_to_canonical: dict[str, str] = dict(CURATED_ARABIC_DERJA)
     phrases: dict[str, dict[str, str]] = {}
-    sources_stats: dict[str, int] = {}
+    entries_provenance: dict[str, dict[str, Any]] = {}
 
-    headers = {"User-Agent": "Dalila-AFI-Derja-Builder/1.0"}
-    with httpx.Client(headers=headers, follow_redirects=True) as client:
-        # 1. eligugliotta/tarc (GitHub)
-        print("[1/3] Fetching eligugliotta/tarc (GitHub)...")
-        tarc_pairs = fetch_tarc(client, max_pairs=1800)
-        sources_stats["eligugliotta/tarc"] = len(tarc_pairs)
-        print(f"      -> {len(tarc_pairs)} pairs")
-        for lat, ar in tarc_pairs:
-            arabizi_to_ar.setdefault(lat, ar)
+    def _record_provenance(key: str, *, sense: str, canonical: str, ar_val: str, context: str) -> None:
+        existing = entries_provenance.get(key)
+        if existing is None:
+            entries_provenance[key] = {
+                "source": "curated_afi_pack",
+                "license": "first_party_afi_dalila",
+                "revision": CURATED_REVISION,
+                "allowed_use": "production",
+                "sense": sense,
+                "context": context,
+                "ar": ar_val,
+                "alternatives": [canonical] if canonical else [],
+            }
+        else:
+            if canonical and canonical not in existing["alternatives"]:
+                existing["alternatives"].append(canonical)
+            if ar_val and not existing.get("ar"):
+                existing["ar"] = ar_val
 
-        # 2. Dhiadev-tn/tunisian-darija-english (HuggingFace)
-        print("[2/3] Fetching Dhiadev-tn/tunisian-darija-english (HuggingFace)...")
-        dhia_rows = fetch_hf_rows(client, "Dhiadev-tn/tunisian-darija-english", max_rows=600)
-        dhia_ar, dhia_en = extract_pairs_from_hf_rows(dhia_rows, max_pairs=900)
-        sources_stats["Dhiadev-tn/tunisian-darija-english"] = len(dhia_ar) + len(dhia_en)
-        print(f"      -> {len(dhia_rows)} rows -> {len(dhia_ar)} ar pairs, {len(dhia_en)} en pairs")
-        for lat, ar in dhia_ar:
-            arabizi_to_ar.setdefault(lat, ar)
-        for lat, en in dhia_en:
-            if len(lat.split()) == 1:
-                arabizi_to_canonical.setdefault(lat, en)
-            elif 2 <= len(lat.split()) <= 3:
-                phrases.setdefault(lat, {"ar": "", "canonical": en, "category": "corpus"})
-
-        # 3. rabeeeehh/arabizi-kit-corpus (HuggingFace)
-        print("[3/3] Fetching rabeeeehh/arabizi-kit-corpus (HuggingFace)...")
-        kit_rows = fetch_hf_rows(client, "rabeeeehh/arabizi-kit-corpus", max_rows=600)
-        kit_ar, _ = extract_pairs_from_hf_rows(kit_rows, max_pairs=1200)
-        sources_stats["rabeeeehh/arabizi-kit-corpus"] = len(kit_ar)
-        print(f"      -> {len(kit_rows)} rows -> {len(kit_ar)} ar pairs")
-        for lat, ar in kit_ar:
-            arabizi_to_ar.setdefault(lat, ar)
-
-    # Cap total corpus-derived entries so lexicon stays crisp (~2,000-4,000 entries, < 2 MB)
-    if len(arabizi_to_ar) > 3400:
-        # Prioritize entries containing Arabizi digits (2,3,5,7,8,9) or short tokens
-        items = list(arabizi_to_ar.items())
-        items.sort(key=lambda kv: (0 if re.search(r"[235789]", kv[0]) else 1, len(kv[0])))
-        arabizi_to_ar = dict(items[:3400])
-
-    # Merge curated AFI Industrial & Real-Estate Derja Pack LAST so it ALWAYS overrides generic pairs
     curated_count = 0
     for arabizi, ar_derja, canonical, cat in CURATED_AFI_PACK:
         curated_count += 1
         key = _clean_latin(arabizi)
         if not key:
             continue
+        _record_provenance(key, sense=cat, canonical=canonical, ar_val=ar_derja, context="afi_investor_domain")
         if " " in key:
             phrases[key] = {"ar": ar_derja, "canonical": canonical, "category": cat}
         else:
@@ -694,9 +631,20 @@ def build_lexicon() -> dict[str, Any]:
         if ar_derja and ar_derja not in arabic_derja_to_canonical and cat in ("land", "unit", "price", "sector", "service", "incentive", "question", "verb", "place"):
             arabic_derja_to_canonical[ar_derja] = canonical
 
-    sources_stats["curated_afi_pack"] = curated_count
+    for ar_k, ar_canon in CURATED_ARABIC_DERJA.items():
+        _record_provenance(ar_k, sense="arabic_derja", canonical=ar_canon, ar_val=ar_k, context="afi_investor_domain")
 
-    # High-precision markers for language.py & derja.py
+    # Strictly guard against dangerous collisions ("ma" is contextual negation/water; quantities use quantities.py!)
+    for banned in ("ma", "melyoun", "malyoun", "mlayen", "melyar", "malyar", "lfoulaneya"):
+        arabizi_to_canonical.pop(banned, None)
+    arabic_derja_to_canonical.pop("مليون", None)
+    arabic_derja_to_canonical.pop("مليار", None)
+    arabic_derja_to_canonical.pop("الفلانية", None)
+
+    sources_stats: dict[str, int] = {
+        "curated_afi_pack": curated_count,
+    }
+
     markers_arabizi = sorted({
         _clean_latin(a)
         for a, _, _, cat in CURATED_AFI_PACK
@@ -705,35 +653,72 @@ def build_lexicon() -> dict[str, Any]:
     })
     markers_arabic = sorted(set(CURATED_ARABIC_DERJA.keys()))
 
-    lexicon = {
-        "metadata": {
-            "version": "1.0.0",
-            "built_at": datetime.now(timezone.utc).isoformat(),
-            "sources": sources_stats,
-            "counts": {
-                "arabizi_to_ar": len(arabizi_to_ar),
-                "arabizi_to_canonical": len(arabizi_to_canonical),
-                "arabic_derja_to_canonical": len(arabic_derja_to_canonical),
-                "phrases": len(phrases),
-                "total_entries": len(arabizi_to_ar) + len(arabic_derja_to_canonical) + len(phrases),
-            },
-        },
-        "arabizi_to_ar": arabizi_to_ar,
-        "arabizi_to_canonical": arabizi_to_canonical,
-        "arabic_derja_to_canonical": arabic_derja_to_canonical,
-        "phrases": phrases,
+    core_payload = {
+        "arabizi_to_ar": dict(sorted(arabizi_to_ar.items())),
+        "arabizi_to_canonical": dict(sorted(arabizi_to_canonical.items())),
+        "arabic_derja_to_canonical": dict(sorted(arabic_derja_to_canonical.items())),
+        "phrases": dict(sorted(phrases.items())),
+        "placeholders": UNSPECIFIED_LOCATION_PLACEHOLDERS,
         "markers_arabizi": markers_arabizi,
         "markers_arabic": markers_arabic,
+        "entries_provenance": dict(sorted(entries_provenance.items())),
+    }
+    content_hash = _compute_content_hash(core_payload)
+
+    snap_saved = _snapshot_existing_lexicon(out_path, versions_dir) if save_snapshot else None
+
+    lexicon = {
+        "metadata": {
+            "version": LEXICON_SCHEMA_VERSION,
+            "profile": "production_curated",
+            "revision": CURATED_REVISION,
+            "content_hash": content_hash,
+            "built_at": datetime.now(timezone.utc).isoformat(),
+            "previous_snapshot": snap_saved,
+            "sources": sources_stats,
+            "dataset_audit": DATASET_AUDIT_REGISTRY,
+            "counts": {
+                "arabizi_to_ar": len(core_payload["arabizi_to_ar"]),
+                "arabizi_to_canonical": len(core_payload["arabizi_to_canonical"]),
+                "arabic_derja_to_canonical": len(core_payload["arabic_derja_to_canonical"]),
+                "phrases": len(core_payload["phrases"]),
+                "placeholders": len(core_payload["placeholders"]),
+                "provenance_entries": len(core_payload["entries_provenance"]),
+                "total_entries": (
+                    len(core_payload["arabizi_to_ar"])
+                    + len(core_payload["arabic_derja_to_canonical"])
+                    + len(core_payload["phrases"])
+                ),
+            },
+        },
+        **core_payload,
     }
 
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_text(json.dumps(lexicon, ensure_ascii=False, indent=1), encoding="utf-8")
-    size_kb = OUT_PATH.stat().st_size / 1024.0
-    print(f"\nSaved {OUT_PATH} ({size_kb:.1f} KB)")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(lexicon, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    shutil.move(str(tmp_path), str(out_path))
+    size_kb = out_path.stat().st_size / 1024.0
+    print(f"Saved {out_path} ({size_kb:.1f} KB) | content_hash={content_hash[:16]}...")
     print("Counts:", json.dumps(lexicon["metadata"]["counts"], ensure_ascii=False))
     print("Sources:", json.dumps(sources_stats, ensure_ascii=False))
+    if snap_saved:
+        print(f"Rollback snapshot saved: {snap_saved}")
     return lexicon
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build or rollback Dalila's provenance-tracked Derja lexicon.")
+    parser.add_argument("--rollback", type=str, default="", help="Path to a previous snapshot in data/lexicon_versions/ to restore.")
+    parser.add_argument("--no-snapshot", action="store_true", help="Skip saving a pre-build rollback snapshot.")
+    args = parser.parse_args()
+    if args.rollback:
+        meta = rollback_lexicon(Path(args.rollback))
+        print("Rolled back lexicon:", json.dumps(meta, ensure_ascii=False))
+        return 0
+    build_lexicon(save_snapshot=not args.no_snapshot)
+    return 0
+
+
 if __name__ == "__main__":
-    build_lexicon()
+    raise SystemExit(main())

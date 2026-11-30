@@ -21,7 +21,7 @@ export default function LanguageSelector({ compact = 'auto', tone = 'light' }) {
     };
   }, [open]);
 
-  const current = LANG_BY_CODE[lang];
+  const current = LANG_BY_CODE[lang] || LANG_BY_CODE.fr;
   const btn =
     tone === 'dark'
       ? 'border-white/30 bg-white/10 text-white hover:bg-white/20'

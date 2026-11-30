@@ -96,7 +96,7 @@ AFI_SERVICES_CATALOG: dict[str, dict[str, Any]] = {
         "code": "acquisition",
         "title_fr": "Acquisition d'un lot industriel",
         "knowledge_ids": [13, 14, 15, 16, 17, 12],
-        "exact_fee_dt": "Selon prix unitaire du m² de la zone (aucun frais de dossier fixe mentionné ; déduction subvention État jusqu'à 85 % en zone de développement régional via APII)",
+        "exact_fee_dt": "Selon prix unitaire du m² de la zone (aucun frais de dossier fixe mentionné ; en zone de développement régional, incitations de l'État selon la zone 1 ou 2 définie par la TIA)",
         "submission_location": "Siège de l'AFI (9 et 13 rue Chott Mariem, Montplaisir, 1002 Tunis Belvédère) ou directions régionales AFI",
         "source_url": "https://www.afi.nat.tn",
         "keywords": [
@@ -348,16 +348,25 @@ def _lot_status_label(lot: sqlite3.Row) -> str:
 
 
 NON_INDUSTRIAL_LOT_NUMS = {"XX", "V", "CV", "EV", "VOIRIE", "ROUTE", "PARKING", "PKG", "ESPACE VERT"}
+_DIRTY_LOT_LABEL_RE = re.compile(
+    r"(?:فارق\s*مخزون|فارق\s*تحديد|فارق|reliquat|stock|ecart|écart)",
+    flags=re.I,
+)
 
 
 def _is_lot_available(lot: sqlite3.Row) -> bool:
-    """Strictly available industrial lot for acquisition or auction.
-    Excludes non-industrial master/infrastructure parcels (XX, V=Voirie, CV=Centre de Vie, EV).
+    """Strictly available sellable industrial lot for acquisition or auction.
+    Excludes non-industrial master/infrastructure parcels (XX, V=Voirie, CV=Centre de Vie, EV),
+    database inventory/adjustment artifacts (فارق مخزون, فارق تحديد, reliquat, stock), and zero-area lots.
     """
     lot_num_raw = str(lot["LOT_NUM"] or "")
+    if _DIRTY_LOT_LABEL_RE.search(lot_num_raw):
+        return False
     # Strip Arabic diacritics/tatweel and whitespace
     lot_num_clean = re.sub(r"[\u064B-\u065F\u0670\u0640\s]+", "", lot_num_raw).upper()
-    if lot_num_clean in NON_INDUSTRIAL_LOT_NUMS:
+    if not lot_num_clean or lot_num_clean in NON_INDUSTRIAL_LOT_NUMS:
+        return False
+    if _lot_surface(lot) <= 0:
         return False
     status = _lot_status_label(lot)
     return status in ("disponible", "enchere")
@@ -447,8 +456,15 @@ def _incentive_summary(dev_reg: int | None) -> dict[str, Any]:
         return {
             "is_regional_development_zone": True,
             "state_subsidy_eligible": True,
-            "max_land_subsidy_pct": 85,
-            "summary_fr": "Zone de développement régional : éligible à la subvention de l'État jusqu'à 85 % sur le prix du terrain (déduction APII selon la zone et l'éligibilité du projet) et exonérations fiscales/sociales.",
+            "max_land_subsidy_pct": None,
+            "summary_fr": (
+                "Zone de développement régional : le projet peut bénéficier des incitations de l'État "
+                "au titre du développement régional (prime d'investissement, prise en charge jusqu'à 85 % "
+                "des dépenses de travaux d'infrastructure dans la limite de 10 % du coût du projet, "
+                "exonérations fiscales et sociales), selon la zone (1 ou 2) définie par la TIA et "
+                "l'éligibilité du projet. Source : TIA (tia.gov.tn)."
+            ),
+            "source_url": "https://tia.gov.tn/fr/pourquoi-la-tunisie/package-dincitation-general/",
             "partner_agencies": ["APII", "TIA", "APIA", "FIPA"],
         }
     return {
@@ -598,6 +614,15 @@ def search_lots(
                         continue
                     dists = [float(c["distance"]) for c in matching_coms if c["distance"] is not None]
                     matched_commodity_distance = min(dists) if dists else None
+                    # When searching near a port without a specific inland governorate, exclude landlocked zones (> 60 km)
+                    if (
+                        governorate is None
+                        and zone_name is None
+                        and _normalize(near_commodity) in ("port", "bort", "ميناء")
+                        and matched_commodity_distance is not None
+                        and matched_commodity_distance > 60.0
+                    ):
+                        continue
 
                 lot_rows = conn.execute(
                     """
@@ -646,7 +671,11 @@ def search_lots(
                         }
                     )
 
-                matching_lots.sort(key=lambda x: x["surface_m2"])
+                if min_surface is None or float(min_surface) >= 100:
+                    # Rank real industrial lots (>= 100 m²) ahead of tiny utility plots (< 100 m²)
+                    matching_lots.sort(key=lambda x: (0 if x["surface_m2"] >= 100 else 1, x["surface_m2"]))
+                else:
+                    matching_lots.sort(key=lambda x: x["surface_m2"])
 
                 regroupement_lots: Optional[dict[str, Any]] = None
                 if min_surface is not None and not matching_lots and available_lots:
@@ -809,14 +838,17 @@ def estimate_lot_cost(zone_id: int | str, surface_m2: float) -> dict[str, Any]:
 
         if is_dr:
             subsidy_note = (
-                "Cette zone est classée Zone de Développement Régional : les subventions de l'État via l'APII "
-                "(pouvant atteindre jusqu'à 85 % selon la zone et l'éligibilité du projet) sont déduites du prix du terrain. "
-                "Le taux exact dépend de l'étude officielle APII/AFI et n'est pas garanti à l'avance."
+                "Cette zone est classée Zone de Développement Régional : le projet peut bénéficier des incitations "
+                "de l'État (prime d'investissement, prise en charge jusqu'à 85 % des dépenses de travaux "
+                "d'infrastructure dans la limite de 10 % du coût du projet, exonérations fiscales et sociales), "
+                "selon la zone de développement régional (1 ou 2) définie par la TIA et l'éligibilité du projet "
+                "(https://tia.gov.tn/fr/pourquoi-la-tunisie/package-dincitation-general/). "
+                "Aucune subvention n'est déduite automatiquement de l'estimation du tarif AFI."
             )
         else:
             subsidy_note = (
                 "Cette zone est hors développement régional prioritaire (zone littorale / Grand Tunis) : "
-                "le tarif unitaire standard AFI s'applique sans subvention foncière de développement régional."
+                "le tarif unitaire standard AFI s'applique."
             )
 
         return {
@@ -998,7 +1030,8 @@ def check_zone_activity_and_neighbors(
                 "coverage_pct": cahier.get("coverage_pct", round((indexed_p / total_p) * 100.0, 1) if total_p else 0.0),
                 "compatibility_status": compat_status,
                 "matched_allowed_clauses": matched_allowed[:5],
-                "matched_forbidden_clauses": (matched_forbidden or cahier.get("forbidden_activities", [])[:3])[:5],
+                "matched_forbidden_clauses": matched_forbidden[:5],
+                "zone_forbidden_clauses": cahier.get("forbidden_activities", [])[:3],
                 "matched_conditional_articles": matched_conditional_articles[:3],
                 "matched_articles": matched_articles[:5],
                 "sample_zone_articles": cahier.get("key_articles", [])[:5],
@@ -1055,18 +1088,24 @@ def check_zone_activity_and_neighbors(
                 f"Synergie potentielle : {sector_counts[queried_sector]} lot(s) voisin(s) relèvent déjà du secteur « {queried_sector} »."
             )
 
-        # Safe recommendation action: NEVER return 'confirmer' when cahier is missing or operative rule not evidenced!
+        # Canonical 4-state verdict: prohibited | conditional | permitted | needs_verification
+        # Missing cahier or absence of an explicit restriction is NEVER permission!
         compat_st = cahier_assessment.get("compatibility_status")
         if compat_st == "potentially_restricted":
             recommendation_action = "deconseiller"
+            verdict = "prohibited"
         elif compat_st == "conditionally_permitted_anpe":
             recommendation_action = "conditionnel"
+            verdict = "conditional"
         elif (is_query_chem and has_agro_neighbors) or (is_query_agro and has_chem_neighbors):
             recommendation_action = "proposer_autre_lot"
+            verdict = "conditional"
         elif compat_st == "explicitly_referenced_allowed":
             recommendation_action = "confirmer"
+            verdict = "permitted"
         else:
             recommendation_action = "needs_verification"
+            verdict = "needs_verification"
 
         return {
             "found": True,
@@ -1078,6 +1117,7 @@ def check_zone_activity_and_neighbors(
             "activity_queried": activity_keyword,
             "classified_sector": queried_sector,
             "lot_num": lot_num,
+            "verdict": verdict,
             "recommendation_action": recommendation_action,
             "cahier_des_charges": cahier_assessment,
             "neighboring_sectors_summary": {

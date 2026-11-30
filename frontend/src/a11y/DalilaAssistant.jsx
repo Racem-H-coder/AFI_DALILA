@@ -73,7 +73,8 @@ export default function DalilaAssistant() {
   // Listening ended without any recognized text.
   const wasListening = useRef(false);
   useEffect(() => {
-    if (voice.listening) {
+    // In live mode the backend transcribes after recording stops: still waiting for text.
+    if (voice.listening || voice.transcribing) {
       wasListening.current = true;
       setPhase('listening');
       return undefined;
@@ -87,7 +88,7 @@ export default function DalilaAssistant() {
       a11y.onListenCancel();
     }, 400);
     return () => clearTimeout(id);
-  }, [voice.listening]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [voice.listening, voice.transcribing]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = useCallback(() => {
     if (!consent) {

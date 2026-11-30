@@ -15,6 +15,39 @@ from typing import Any, Iterable, Optional
 from backend.config import settings
 
 
+def auto_increment_pk(backend: str) -> str:
+    """Return dialect-appropriate auto-increment primary key clause (SQLite vs MariaDB 10.11)."""
+    return "INT AUTO_INCREMENT PRIMARY KEY" if backend == "mariadb" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+
+def insert_ignore_prefix(backend: str) -> str:
+    """Return dialect-appropriate INSERT IGNORE prefix (SQLite vs MariaDB 10.11)."""
+    return "INSERT IGNORE INTO" if backend == "mariadb" else "INSERT OR IGNORE INTO"
+
+
+def unique_key_type(backend: str, length: int = 255) -> str:
+    """Return dialect-appropriate UNIQUE string column type (MariaDB requires bounded VARCHAR for UNIQUE indexes)."""
+    return f"VARCHAR({length})" if backend == "mariadb" else "TEXT"
+
+
+def table_columns(conn: UnifiedDBConnection, table_name: str) -> set[str]:
+    """Return column names of a table across SQLite and MariaDB 10.11 without SQLite-only PRAGMA."""
+    if conn.backend == "mariadb":
+        rows = conn.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+            (table_name,),
+        ).fetchall()
+        return {
+            (r["COLUMN_NAME"] if isinstance(r, dict) else r[0])
+            for r in rows
+        }
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {
+        (r["name"] if isinstance(r, dict) or hasattr(r, "keys") else r[1])
+        for r in rows
+    }
+
+
 def translate_sql_placeholders(sql: str) -> str:
     """Translate SQLite '?' parameter placeholders to PyMySQL '%s' outside string literals.
 

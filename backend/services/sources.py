@@ -26,7 +26,13 @@ import httpx
 from pypdf import PdfReader
 
 from backend.config import settings
-from backend.db.connection import UnifiedDBConnection, get_db_connection
+from backend.db.connection import (
+    UnifiedDBConnection,
+    auto_increment_pk,
+    get_db_connection,
+    insert_ignore_prefix,
+    unique_key_type,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 OFFICIAL_SOURCES_PATH = PROJECT_ROOT / "data" / "official_sources.json"
@@ -262,14 +268,17 @@ def ensure_source_configs_seeded() -> None:
     """Create chatbot_source_configs and pre-seed the 7 official portals from official_sources.json."""
     conn = _get_conn()
     try:
+        pk_col = auto_increment_pk(conn.backend)
+        uq_col = unique_key_type(conn.backend, 255)
+        ins_ign = insert_ignore_prefix(conn.backend)
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS chatbot_source_configs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_key TEXT UNIQUE NOT NULL,
+                id {pk_col},
+                source_key {uq_col} UNIQUE NOT NULL,
                 name TEXT NOT NULL,
                 acronym TEXT,
-                url TEXT UNIQUE NOT NULL,
+                url {uq_col} UNIQUE NOT NULL,
                 category TEXT,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 status TEXT NOT NULL DEFAULT 'pending',
@@ -279,14 +288,15 @@ def ensure_source_configs_seeded() -> None:
             )
             """
         )
-        existing = conn.execute("SELECT COUNT(*) FROM chatbot_source_configs").fetchone()[0]
+        existing_row = conn.execute("SELECT COUNT(*) AS cnt FROM chatbot_source_configs").fetchone()
+        existing = existing_row["cnt"] if isinstance(existing_row, dict) or hasattr(existing_row, "keys") else existing_row[0]
         if existing == 0 and OFFICIAL_SOURCES_PATH.exists():
             data = json.loads(OFFICIAL_SOURCES_PATH.read_text(encoding="utf-8"))
             now = datetime.now(timezone.utc).isoformat()
             for item in data.get("sources", []):
                 conn.execute(
-                    """
-                    INSERT OR IGNORE INTO chatbot_source_configs (
+                    f"""
+                    {ins_ign} chatbot_source_configs (
                         source_key, name, acronym, url, category, enabled, status, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
                     """,

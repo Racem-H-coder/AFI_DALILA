@@ -83,9 +83,9 @@ const SimulatedLandscape = forwardRef(function SimulatedLandscape({ property }, 
         const apply = () => cam.current?.setAttribute('transform', `translate(${state.x} ${state.y}) scale(${state.s})`);
         tl.current = gsap
           .timeline({ onComplete: resolve })
-          .to(state, { x: mid.x, y: mid.y, s: mid.scale, duration: 2.2, ease: 'power2.inOut', onUpdate: apply })
-          .to(state, { x: end.x, y: end.y, s: end.scale, duration: 2, ease: 'power3.inOut', onUpdate: apply })
-          .fromTo(highlight.current, { opacity: 0 }, { opacity: 1, duration: 0.6 }, '-=0.4');
+          .to(state, { x: mid.x, y: mid.y, s: mid.scale, duration: 0.55, ease: 'power2.inOut', onUpdate: apply })
+          .to(state, { x: end.x, y: end.y, s: end.scale, duration: 0.55, ease: 'power3.inOut', onUpdate: apply })
+          .fromTo(highlight.current, { opacity: 0 }, { opacity: 1, duration: 0.25 }, '-=0.15');
       });
     },
     reverse() {

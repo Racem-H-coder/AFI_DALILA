@@ -4,11 +4,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LANG_BY_CODE } from '../i18n/languages';
 import { DATA_MODE, synthesize, transcribe } from '../services/api';
+import { voiceResult } from '../lib/voiceResult';
 
 const SR = typeof window !== 'undefined' ? window.SpeechRecognition || window.webkitSpeechRecognition : null;
 
 // Dictation ends after this much silence once the user has started talking.
-export const SILENCE_MS = 3500;
+export const SILENCE_MS = 1800;
 // Before the first word, wait longer so the user has time to start speaking.
 const START_GRACE_MS = 8000;
 // Mic level (RMS, 0..1) above which the recording fallback counts it as speech.
@@ -69,18 +70,46 @@ export function watchSilence(stream, onSilence) {
 
 export function useVoice({ lang, onFinal }) {
   const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [interim, setInterim] = useState('');
   const [speakingId, setSpeakingId] = useState(null);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(null); // { id, text, opts } | null
   const [error, setError] = useState(null); // 'unavailable' | 'denied' | null
   const [dialectNotice, setDialectNotice] = useState(false);
   const recRef = useRef(null);
+  const recognitionGenRef = useRef(0);
+  const listeningIntentRef = useRef(false);
+  const recognitionAbortRef = useRef(null);
+  const recordingCleanupRef = useRef(null);
+  const maxRecordTimerRef = useRef(null);
   const mediaRef = useRef(null);
   const audioRef = useRef(null);
+  const audioUrlRef = useRef(null);
+  const speechGenRef = useRef(0);
+  const queueRef = useRef([]); // [{ id, text, opts }]
+  const playingQueueRef = useRef(false);
   const finalRef = useRef(onFinal);
   finalRef.current = onFinal;
 
   const sttSupported = !!SR || (DATA_MODE === 'live' && typeof MediaRecorder !== 'undefined');
   const secure = typeof window !== 'undefined' && (window.isSecureContext || location.hostname === 'localhost');
+
+  const cleanupAudio = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      try {
+        URL.revokeObjectURL(audioUrlRef.current);
+      } catch {
+        /* ignore */
+      }
+      audioUrlRef.current = null;
+    }
+  }, []);
 
   // Some browsers load voices asynchronously.
   useEffect(() => {
@@ -91,19 +120,96 @@ export function useVoice({ lang, onFinal }) {
     return () => window.speechSynthesis.removeEventListener?.('voiceschanged', noop);
   }, []);
 
+  const stopSpeaking = useCallback(() => {
+    speechGenRef.current += 1;
+    queueRef.current = [];
+    playingQueueRef.current = false;
+    window.speechSynthesis?.cancel();
+    cleanupAudio();
+    setSpeakingId(null);
+    setAutoplayBlocked(null);
+  }, [cleanupAudio]);
+
   const stopListening = useCallback(() => {
     recRef.current?.stop?.();
     if (mediaRef.current?.state === 'recording') mediaRef.current.stop();
   }, []);
 
+  const cancelListening = useCallback(() => {
+    listeningIntentRef.current = false;
+    recognitionGenRef.current += 1;
+    recognitionAbortRef.current?.abort();
+    clearTimeout(maxRecordTimerRef.current);
+    recRef.current?.abort?.();
+    if (mediaRef.current?.state === 'recording') mediaRef.current.stop();
+    recordingCleanupRef.current?.();
+    recordingCleanupRef.current = null;
+    setListening(false);
+    setTranscribing(false);
+  }, []);
+
   const startListening = useCallback(async () => {
+    cancelListening();
+    const gen = recognitionGenRef.current;
+    // Immediately interrupt any active TTS playback before recording
+    stopSpeaking();
     setError(null);
     setInterim('');
     if (!secure || !sttSupported) {
       setError('unavailable');
       return;
     }
-    const meta = LANG_BY_CODE[lang] || LANG_BY_CODE.fr;
+    listeningIntentRef.current = true;
+    // In live mode, prefer MediaRecorder -> backend faster-whisper with lang='auto'
+    // so the user can speak French, Tunisian, Arabic, or English freely without
+    // Chrome's single-language Web Speech API locking to one language.
+    if (DATA_MODE === 'live' && typeof MediaRecorder !== 'undefined') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (gen !== recognitionGenRef.current) { stream.getTracks().forEach((tr) => tr.stop()); return; }
+        const chunks = [];
+        const mr = new MediaRecorder(stream);
+        const stopSilenceWatch = watchSilence(stream, () => mr.state === 'recording' && mr.stop());
+        recordingCleanupRef.current = () => { stopSilenceWatch(); stream.getTracks().forEach((tr) => tr.stop()); };
+        mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        mr.onstop = async () => {
+          stopSilenceWatch();
+          stream.getTracks().forEach((tr) => tr.stop());
+          clearTimeout(maxRecordTimerRef.current);
+          if (gen !== recognitionGenRef.current) return;
+          listeningIntentRef.current = false;
+          setListening(false);
+          if (!chunks.length) return;
+          setTranscribing(true);
+          try {
+            const controller = new AbortController();
+            recognitionAbortRef.current = controller;
+            const res = await transcribe(new Blob(chunks, { type: mr.mimeType }), 'auto', { signal: controller.signal });
+            if (gen !== recognitionGenRef.current) return;
+            if (res?.ok && res.text) {
+              const parsed = voiceResult(res);
+              finalRef.current?.(parsed.text, parsed.metadata);
+            } else {
+              setError(res?.error_code === 'STT_BUSY' ? 'busy' : 'unavailable');
+            }
+          } catch {
+            if (gen === recognitionGenRef.current) setError('unavailable');
+          } finally {
+            if (gen === recognitionGenRef.current) setTranscribing(false);
+          }
+        };
+        mediaRef.current = mr;
+        mr.start();
+        setListening(true);
+        maxRecordTimerRef.current = setTimeout(() => mr.state === 'recording' && mr.stop(), 30000);
+      } catch {
+        if (gen === recognitionGenRef.current) listeningIntentRef.current = false;
+        setError('denied');
+      }
+      return;
+    }
+
+    const meta = LANG_BY_CODE[lang] || { speech: lang || 'fr-FR' };
     if (SR) {
       const rec = new SR();
       rec.lang = meta.speech;
@@ -134,10 +240,12 @@ export function useVoice({ lang, onFinal }) {
       };
       rec.onend = () => {
         clearTimeout(silenceTimer);
+        if (gen !== recognitionGenRef.current) return;
+        listeningIntentRef.current = false;
         setListening(false);
         recRef.current = null;
         setInterim('');
-        if (heard.trim()) finalRef.current?.(heard.trim());
+        if (heard.trim()) finalRef.current?.(heard.trim(), { provenance: 'voice' });
       };
       recRef.current = rec;
       try {
@@ -145,91 +253,142 @@ export function useVoice({ lang, onFinal }) {
         setListening(true);
         stopAfter(START_GRACE_MS);
       } catch {
+        listeningIntentRef.current = false;
         setError('unavailable');
       }
-      return;
     }
-    // Fallback: record and send to backend faster-whisper (live mode only).
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const chunks = [];
-      const mr = new MediaRecorder(stream);
-      const stopSilenceWatch = watchSilence(stream, () => mr.state === 'recording' && mr.stop());
-      mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-      mr.onstop = async () => {
-        stopSilenceWatch();
-        stream.getTracks().forEach((tr) => tr.stop());
-        setListening(false);
-        try {
-          const res = await transcribe(new Blob(chunks, { type: mr.mimeType }), lang);
-          if (res?.ok && res.text) finalRef.current?.(res.text);
-          else setError('unavailable');
-        } catch {
-          setError('unavailable');
-        }
-      };
-      mediaRef.current = mr;
-      mr.start();
-      setListening(true);
-      setTimeout(() => mr.state === 'recording' && mr.stop(), 12000);
-    } catch {
-      setError('denied');
-    }
-  }, [lang, secure, sttSupported]);
+  }, [lang, secure, sttSupported, stopSpeaking, cancelListening]);
 
-  const stopSpeaking = useCallback(() => {
-    window.speechSynthesis?.cancel();
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    setSpeakingId(null);
-  }, []);
-
-  const speak = useCallback(
-    async (id, text, { replyLang, script } = {}) => {
-      stopSpeaking();
-      const code = replyLang || lang;
-      const meta = LANG_BY_CODE[code] || LANG_BY_CODE.fr;
+  const playSingleItem = useCallback(
+    async (item, gen) => {
+      if (listeningIntentRef.current) return false;
+      const { id, text, opts = {} } = item;
+      const code = opts.replyLang || lang || 'fr';
+      const meta =
+        LANG_BY_CODE[code] ||
+        (code === 'tn'
+          ? { speech: 'ar-TN', ttsFallback: 'ar-SA' }
+          : { speech: code, ttsFallback: null });
       const clean = speakableText(text);
-      if (!clean) return;
+      if (!clean && !opts.reply_id) return true;
+      if (gen !== speechGenRef.current) return false;
       setSpeakingId(id);
 
       if (DATA_MODE === 'live') {
         try {
-          const url = await synthesize({ text: clean, lang: code, script: script || 'latin' });
+          const url = await synthesize({
+            text: clean,
+            lang: code,
+            script: opts.script || (code === 'tn' ? 'arabizi' : code === 'ar' ? 'arabic' : 'latin'),
+            reply_id: opts.reply_id,
+            session_id: opts.session_id,
+          });
+          if (gen !== speechGenRef.current) {
+            if (url) URL.revokeObjectURL(url);
+            return false;
+          }
           if (url) {
+            cleanupAudio();
             const a = new Audio(url);
             audioRef.current = a;
-            a.onended = () => setSpeakingId(null);
-            await a.play();
-            return;
+            audioUrlRef.current = url;
+            return await new Promise((resolve) => {
+              a.onended = () => {
+                cleanupAudio();
+                resolve(true);
+              };
+              a.onerror = () => {
+                cleanupAudio();
+                resolve(true);
+              };
+              a.play().catch((err) => {
+                cleanupAudio();
+                if (gen === speechGenRef.current) {
+                  // Autoplay blocked by browser policy -> expose non-blocking one-click Replay
+                  if (err?.name === 'NotAllowedError' || String(err?.message || '').toLowerCase().includes('play')) {
+                    setAutoplayBlocked({ id, text: opts.fullText || text, opts });
+                    setSpeakingId(null);
+                    resolve(false);
+                    return;
+                  }
+                }
+                resolve(true);
+              });
+            });
           }
         } catch {
-          /* fall back to the browser voice below (BNF4) */
+          /* fall back to browser voice below (BNF4) */
         }
       }
-      if (!window.speechSynthesis) {
-        setSpeakingId(null);
-        return;
-      }
-      let voice = pickVoice(meta.speech);
-      let usedLang = meta.speech;
-      const isDialect = !!meta.ttsFallback;
-      if (isDialect && (!voice || !voice.lang.toLowerCase().startsWith(meta.speech.toLowerCase()))) {
-        voice = pickVoice(meta.ttsFallback) || voice;
-        usedLang = meta.ttsFallback;
-        setDialectNotice(true);
-      } else setDialectNotice(false);
-      const u = new SpeechSynthesisUtterance(clean);
-      u.lang = usedLang;
-      if (voice) u.voice = voice;
-      u.rate = 1;
-      u.onend = () => setSpeakingId(null);
-      u.onerror = () => setSpeakingId(null);
-      window.speechSynthesis.speak(u);
+
+      if (gen !== speechGenRef.current) return false;
+      if (!window.speechSynthesis || !clean) return true;
+      return await new Promise((resolve) => {
+        let voice = pickVoice(meta.speech);
+        let usedLang = meta.speech;
+        const isDialect = !!meta.ttsFallback;
+        if (isDialect && (!voice || !voice.lang.toLowerCase().startsWith(meta.speech.toLowerCase()))) {
+          voice = pickVoice(meta.ttsFallback) || voice;
+          usedLang = meta.ttsFallback;
+          setDialectNotice(true);
+        } else {
+          setDialectNotice(false);
+        }
+        const u = new SpeechSynthesisUtterance(clean);
+        u.lang = usedLang;
+        if (voice) u.voice = voice;
+        u.rate = 1;
+        u.onend = () => resolve(true);
+        u.onerror = () => resolve(true);
+        window.speechSynthesis.speak(u);
+      });
     },
-    [lang, stopSpeaking]
+    [lang, cleanupAudio]
+  );
+
+  const drainQueue = useCallback(
+    async (gen) => {
+      if (playingQueueRef.current) return;
+      playingQueueRef.current = true;
+      try {
+        while (queueRef.current.length > 0 && gen === speechGenRef.current) {
+          const next = queueRef.current.shift();
+          const ok = await playSingleItem(next, gen);
+          if (!ok) {
+            queueRef.current = [];
+            break;
+          }
+        }
+      } finally {
+        playingQueueRef.current = false;
+        if (gen === speechGenRef.current && queueRef.current.length === 0) {
+          setSpeakingId(null);
+        }
+      }
+    },
+    [playSingleItem]
+  );
+
+  const speak = useCallback(
+    async (id, text, opts = {}) => {
+      stopSpeaking();
+      const gen = speechGenRef.current;
+      queueRef.current.push({ id, text, opts });
+      await drainQueue(gen);
+    },
+    [stopSpeaking, drainQueue]
+  );
+
+  /** Queue a chunk (e.g. first sentence during streaming, then remainder on done) without cancelling current playback. */
+  const enqueueSpeech = useCallback(
+    (id, text, opts = {}) => {
+      const clean = speakableText(text);
+      if (!clean && !opts.reply_id) return;
+      const gen = speechGenRef.current;
+      queueRef.current.push({ id, text, opts });
+      drainQueue(gen);
+    },
+    [drainQueue]
   );
 
   // On unmount, stop only what this hook started (other readings on the page,
@@ -237,14 +396,21 @@ export function useVoice({ lang, onFinal }) {
   const speakingRef = useRef(null);
   speakingRef.current = speakingId;
   useEffect(() => () => {
+    recognitionGenRef.current += 1;
+    recognitionAbortRef.current?.abort();
+    recordingCleanupRef.current?.();
+    clearTimeout(maxRecordTimerRef.current);
+    speechGenRef.current += 1;
+    queueRef.current = [];
     recRef.current?.abort?.();
-    if (audioRef.current) audioRef.current.pause();
+    if (mediaRef.current?.state === 'recording') mediaRef.current.stop();
     if (speakingRef.current) window.speechSynthesis?.cancel();
-  }, []);
+    cleanupAudio();
+  }, [cleanupAudio]);
 
   return {
-    listening, interim, error, setError, startListening, stopListening,
-    speak, stopSpeaking, speakingId, dialectNotice,
+    listening, transcribing, interim, error, setError, startListening, stopListening, cancelListening,
+    speak, enqueueSpeech, stopSpeaking, speakingId, autoplayBlocked, dialectNotice,
     sttSupported: sttSupported && secure,
     ttsSupported: !!window.speechSynthesis || DATA_MODE === 'live',
   };

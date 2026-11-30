@@ -20,7 +20,7 @@ export default function ChatLauncher() {
       type="button"
       onClick={onClick}
       // max-md: on phones the label is hidden, so the button shrinks to the avatar alone.
-      className="group fixed bottom-5 end-5 z-[900] flex items-center gap-3 rounded-full bg-afi-orange py-2 pe-2 ps-5 text-white shadow-lift transition hover:bg-afi-warm max-md:bottom-3 max-md:end-3 max-md:gap-0 max-md:p-1 max-md:ps-1 max-md:pe-1"
+      className="group fixed bottom-5 end-5 z-[1250] flex items-center gap-3 rounded-full bg-afi-orange py-2 pe-2 ps-5 text-white shadow-lift transition hover:bg-afi-warm max-md:bottom-3 max-md:end-3 max-md:gap-0 max-md:p-1 max-md:ps-1 max-md:pe-1"
       aria-label={t('chat.open')}
     >
       <span className="hidden text-sm font-bold sm:inline">{t('chat.open')}</span>

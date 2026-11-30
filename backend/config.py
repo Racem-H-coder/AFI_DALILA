@@ -11,10 +11,12 @@ LANGUAGE_REGISTRY: dict[str, dict[str, object]] = {
     "ar": {"name": "Arabe standard", "v1_enabled": True, "rtl_arabic": True, "tts_voice": "ar-SA-ZariyahNeural", "whisper_lang": "ar"},
     "fr": {"name": "Français", "v1_enabled": True, "rtl_arabic": False, "tts_voice": "fr-FR-DeniseNeural", "whisper_lang": "fr"},
     "en": {"name": "English", "v1_enabled": True, "rtl_arabic": False, "tts_voice": "en-US-JennyNeural", "whisper_lang": "en"},
-    "dz": {"name": "Algérien", "v1_enabled": False, "rtl_arabic": True, "tts_voice": "ar-DZ-AminaNeural", "whisper_lang": "ar"},
-    "ly": {"name": "Libyen", "v1_enabled": False, "rtl_arabic": True, "tts_voice": "ar-LY-ImanNeural", "whisper_lang": "ar"},
-    "de": {"name": "Deutsch", "v1_enabled": False, "rtl_arabic": False, "tts_voice": "de-DE-KatjaNeural", "whisper_lang": "de"},
-    "tr": {"name": "Türkçe", "v1_enabled": False, "rtl_arabic": False, "tts_voice": "tr-TR-EmelNeural", "whisper_lang": "tr"},
+    "dz": {"name": "Algérien", "v1_enabled": True, "rtl_arabic": True, "tts_voice": "ar-DZ-AminaNeural", "whisper_lang": "ar"},
+    "ly": {"name": "Libyen", "v1_enabled": True, "rtl_arabic": True, "tts_voice": "ar-LY-ImanNeural", "whisper_lang": "ar"},
+    "de": {"name": "Deutsch", "v1_enabled": True, "rtl_arabic": False, "tts_voice": "de-DE-KatjaNeural", "whisper_lang": "de"},
+    "tr": {"name": "Türkçe", "v1_enabled": True, "rtl_arabic": False, "tts_voice": "tr-TR-EmelNeural", "whisper_lang": "tr"},
+    "es": {"name": "Español", "v1_enabled": True, "rtl_arabic": False, "tts_voice": "es-ES-ElviraNeural", "whisper_lang": "es"},
+    "it": {"name": "Italiano", "v1_enabled": True, "rtl_arabic": False, "tts_voice": "it-IT-ElsaNeural", "whisper_lang": "it"},
 }
 
 TTS_VOICES: dict[str, str] = {code: str(meta["tts_voice"]) for code, meta in LANGUAGE_REGISTRY.items()}
@@ -27,14 +29,16 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM settings (local-first Ollama qwen3:8b + Derja-ready Model Router BNF10)
+    # LLM settings (local-first Ollama qwen3:4b 100% VRAM on RTX 3050 6GB + Derja-ready Model Router BNF10)
     llm_provider: str = "ollama"
     ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_model_general: str = "qwen3:8b"
+    ollama_model_general: str = "qwen3:4b"
     ollama_model_tn: str = ""
     tn_llm_base_url: str = ""
     ollama_think: bool = False
-    ollama_timeout_seconds: float = 35.0
+    ollama_timeout_seconds: float = 14.0
+    chat_rewrite_enabled: bool = False
+    chat_model_budget_seconds: float = 4.0
 
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
@@ -51,6 +55,10 @@ class Settings(BaseSettings):
     whisper_model_tn: str = ""
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
+    whisper_beam_size: int = 1
+    whisper_word_timestamps: bool = True
+    whisper_second_pass: bool = True
+    whisper_retry_budget_seconds: float = 5.0
     tts_provider: str = "edge_tts"
 
     # Database backend (sqlite | mariadb — BNF11 compatibility with AFI MariaDB 10.11)
@@ -72,6 +80,13 @@ class Settings(BaseSettings):
     api_port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     afi_admin_token: str = ""
+    analytics_enabled: bool = True
+    analytics_db_path: str = "data/client_insights.db"
+
+    @property
+    def analytics_db_file(self) -> Path:
+        p = Path(self.analytics_db_path)
+        return p if p.is_absolute() else PROJECT_ROOT / p
 
     @property
     def db_file(self) -> Path:

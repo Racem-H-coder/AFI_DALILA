@@ -66,7 +66,7 @@ export default function CompareTable({ items, rows, orientation, onRemove }) {
 
   if (orientation === 'rows') {
     return (
-      <div className="card max-h-[75vh] overflow-auto">
+      <div className="card isolate max-h-[75vh] overflow-auto">
         <table className="w-max min-w-full border-separate border-spacing-0 text-sm">
           <caption className="sr-only">{t('compare.title')}</caption>
           <thead>
@@ -102,7 +102,7 @@ export default function CompareTable({ items, rows, orientation, onRemove }) {
   }
 
   return (
-    <div className="card max-h-[75vh] overflow-auto">
+    <div className="card isolate max-h-[75vh] overflow-auto">
       <table className="w-max min-w-full border-separate border-spacing-0 text-sm">
         <caption className="sr-only">{t('compare.title')}</caption>
         <thead>

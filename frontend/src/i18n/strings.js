@@ -156,7 +156,7 @@ const fr = {
   'cap.agent.d': 'Recherche, comparaison, puis préparation de votre pré-dossier en PDF.',
   'cap.services.t': 'Vous oriente vers le bon service',
   'cap.services.d': 'Même si vous ne connaissez pas son nom : quelques questions à choix suffisent.',
-  'cap.truth.t': "N'invente rien",
+  'cap.truth.t': "S'appuie sur les données officielles AFI",
   'cap.truth.d': "Si l'information manque, Dalila le dit et vous donne le contact de l'AFI.",
 
   'landing.langsTitle': '4 langues, à l’écrit comme à la voix',
@@ -591,7 +591,7 @@ const en = {
   'cap.agent.d': 'Search, compare, then prepare your pre-application PDF.',
   'cap.services.t': 'Guides you to the right service',
   'cap.services.d': 'Even if you don’t know its name: a few multiple-choice questions are enough.',
-  'cap.truth.t': 'Never makes things up',
+  'cap.truth.t': 'Uses official AFI data',
   'cap.truth.d': 'When information is missing, Dalila says so and gives you the AFI contact.',
   'landing.langsTitle': '4 languages, written and spoken',
   'landing.langsText': 'Pick your language or just type: Dalila detects it and answers in the same script.',
@@ -1010,7 +1010,7 @@ const ar = {
   'cap.agent.d': 'البحث ثم المقارنة ثم إعداد ملفك الأولي بصيغة PDF.',
   'cap.services.t': 'توجّهك نحو الخدمة المناسبة',
   'cap.services.d': 'حتى إن لم تعرف اسمها: بضعة أسئلة اختيارية تكفي.',
-  'cap.truth.t': 'لا تختلق شيئًا',
+  'cap.truth.t': 'تستند إلى بيانات الوكالة الرسمية',
   'cap.truth.d': 'إذا نقصت المعلومة تقول ذلك وتعطيك عنوان الاتصال بالوكالة.',
   'landing.langsTitle': '4 لغات، كتابةً وصوتًا',
   'landing.langsText': 'اختر لغتك أو اكتب مباشرة: تكتشف دليلة اللغة وتجيب بنفس الكتابة.',
@@ -1345,7 +1345,7 @@ const tn = {
   'cap.lang.d': 'بالعربي ولا بالأرقام («n7eb terrain f Sfax»)، حتى مخلّط بالفرنساوي.',
   'cap.voice.t': 'تسمعك وتجاوبك بالصوت',
   'cap.voice.d': 'قول سؤالك، ثبّت في الكلام اللي فهمتو، واسمع الجواب.',
-  'cap.truth.t': 'ما تخترع شي',
+  'cap.truth.t': 'تعتمد على معطيات الوكالة الرسمية',
   'cap.truth.d': 'كان المعلومة ناقصة تقلّك، وتعطيك كونتاكت الوكالة.',
   'landing.voiceTitle': 'احكي عادي',
   'chat.placeholder': 'اكتب سؤالك…',
@@ -1484,7 +1484,7 @@ const de = {
   'cap.search.t': 'Findet Parzellen und Zonen',
   'cap.agent.t': 'Verkettet Aktionen',
   'cap.services.t': 'Führt zum richtigen Dienst',
-  'cap.truth.t': 'Erfindet nichts',
+  'cap.truth.t': 'Nutzt offizielle AFI-Daten',
   'chat.subtitle': 'KI-Beraterin · AFI',
   'chat.placeholder': 'Ihre Frage…',
   'chat.send': 'Senden',
@@ -1594,7 +1594,7 @@ const tr = {
   'cap.search.t': 'Parsel ve bölge bulur',
   'cap.agent.t': 'Adımları birleştirir',
   'cap.services.t': 'Doğru hizmete yönlendirir',
-  'cap.truth.t': 'Hiçbir şey uydurmaz',
+  'cap.truth.t': 'Resmî AFI verilerini kullanır',
   'chat.subtitle': 'Yapay zekâ danışmanı · AFI',
   'chat.placeholder': 'Sorunuzu yazın…',
   'chat.send': 'Gönder',
@@ -1629,8 +1629,12 @@ const tr = {
 };
 
 export const STRINGS = { fr, en, ar, tn, dz, ly, de, tr };
+STRINGS.es = { 'chat.placeholder':'Escriba su pregunta…', 'chat.send':'Enviar', 'chat.newShort':'Nueva', 'chat.history':'Historial', 'chat.mic':'Dictar una pregunta', 'chat.micStop':'Detener dictado', 'chat.error':'No he podido completar la respuesta. Inténtelo de nuevo.', 'common.close':'Cerrar' };
+STRINGS.it = { 'chat.placeholder':'Scriva la sua domanda…', 'chat.send':'Invia', 'chat.newShort':'Nuova', 'chat.history':'Cronologia', 'chat.mic':'Dettare una domanda', 'chat.micStop':'Interrompere dettatura', 'chat.error':'Non è stato possibile completare la risposta. Riprovi.', 'common.close':'Chiudi' };
 
 export const FALLBACKS = {
+  es: ['es', 'en', 'fr'],
+  it: ['it', 'en', 'fr'],
   fr: ['fr'],
   en: ['en', 'fr'],
   ar: ['ar', 'fr'],

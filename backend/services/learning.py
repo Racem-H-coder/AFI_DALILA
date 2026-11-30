@@ -29,7 +29,12 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from backend.config import settings
-from backend.db.connection import UnifiedDBConnection, get_db_connection
+from backend.db.connection import (
+    UnifiedDBConnection,
+    auto_increment_pk,
+    get_db_connection,
+    table_columns,
+)
 from backend.services.ontology import get_ontology
 
 # PII Anonymization Patterns (BNF16)
@@ -40,17 +45,23 @@ CIN_LABELED_RE = re.compile(
     r"\b(?:CIN|C\.I\.N\.?|carte\s+d['’]identit[eé]|بطاقة\s+تعريف(?:\s+وطنية)?)\s*[:#\-n°]?\s*\d{8}\b",
     flags=re.I,
 )
-# Match ANY 8-digit identifier/phone (including leading 6 or 8 like 88123456)
-EIGHT_DIGIT_ID_OR_PHONE_RE = re.compile(r"(?<!\d)\d{2}[\s.\-]?\d{3}[\s.\-]?\d{3}(?!\d)")
+# Match ANY 8-digit identifier/phone (including leading 6 or 8 like 88123456),
+# EXCEPT authoritative financial/area amounts immediately followed by currency/area units (e.g. "50 000 000 DT")!
+EIGHT_DIGIT_ID_OR_PHONE_RE = re.compile(
+    r"(?<!\d)\d{2}[\s.\-]?\d{3}[\s.\-]?\d{3}(?!\d)(?!\s*(?:dt|tnd|dinars?|m[²2]|m[eè]tres?|دينار|متر))",
+    flags=re.I,
+)
 
-# Labeled or introduced personal names in FR / EN / AR (up to 5 name tokens)
+# Labeled or introduced personal names in FR / EN / AR / TN Arabizi (up to 5 name tokens)
 NAME_LABELED_RE = re.compile(
     r"((?:^|[\s,;|(])(?:nom\s+et\s+pr[eé]nom|nom|pr[eé]nom|full\s+name|name|contact|promoteur|الاسم\s+واللقب|الاسم|اللقب)\s*[:=\-]\s*)"
     r"([A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+){0,4})",
     flags=re.I,
 )
 NAME_INTRO_RE = re.compile(
-    r"(\b(?:je\s+m['’]appelle|mon\s+nom\s+est|moi\s+c['’]est|my\s+name\s+is|اسمي|أنا\s+اسمي|انا\s+اسمي)\s+)"
+    r"(\b(?:je\s+m['’]appelle|mon\s+nom\s+est|moi\s+c['’]est|my\s+name\s+is|"
+    r"(?:ana\s+)?(?:ismi|esmi|2ismi|smiti)|"
+    r"اسمي|أنا\s+اسمي|انا\s+اسمي)\s+)"
     r"([A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ\u0600-\u06FF'\-]+){0,4})",
     flags=re.I,
 )
@@ -124,13 +135,14 @@ def _is_official_source_ref(source_ref: str) -> bool:
 
 
 def ensure_learning_tables() -> None:
-    """Create chatbot_learning_audit in data/afi.db and migrate added_triples column if needed."""
+    """Create chatbot_learning_audit in data/afi.db (SQLite or MariaDB 10.11) and migrate added_triples column if needed."""
     conn = _get_conn()
     try:
+        pk_col = auto_increment_pk(conn.backend)
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS chatbot_learning_audit (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_col},
                 candidate_type TEXT NOT NULL,
                 term TEXT NOT NULL,
                 lang_tag TEXT,
@@ -148,7 +160,7 @@ def ensure_learning_tables() -> None:
             )
             """
         )
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(chatbot_learning_audit)").fetchall()}
+        cols = table_columns(conn, "chatbot_learning_audit")
         if "added_triples" not in cols:
             conn.execute("ALTER TABLE chatbot_learning_audit ADD COLUMN added_triples TEXT")
         conn.commit()
@@ -476,10 +488,19 @@ def run_auto_learning(candidates: Optional[list[dict[str, Any]]] = None) -> dict
         distinct_sessions = _verify_distinct_sessions_in_db(session_ids, log_ids, term=clean_term)
 
         # GATE 1: No Visitor Facts Gate (strictly blocks prices/surfaces/subsidies/availability,
-        # especially when disguised as a synonym label or paired with a spoofed URL!)
+        # INCLUDING written-out financial/free/discount assertions without digits!)
         combined_text = f"{clean_term} {proposed_answer or ''}"
         is_official_backed = _is_official_source_ref(source_ref)
-        if VISITOR_FACT_CLAIM_RE.search(combined_text) and (ctype == "synonym" or not is_official_backed):
+        worded_financial_re = re.compile(
+            r"(?:\b(?:free|gratuit\w*|belesh|blech|discount|remise|soldes?|dinar\w*|millime\w*|tnd|"
+            r"khamsa|5amsa|achra|3achra|miya|meyya|melyoun|malyoun|malyar|milliard|"
+            r"prix|soum|tarif|co[uû]te?|cost|cheap|mitro\s+b|m[²2]\s+b)\b|"
+            r"(?:مجاني|بلاش|دينار|مليم|سوم|سعر|خمسة|عشرة|مليون|مليار))",
+            flags=re.I,
+        )
+        if (VISITOR_FACT_CLAIM_RE.search(combined_text) or (ctype == "synonym" and worded_financial_re.search(clean_term))) and (
+            ctype == "synonym" or not is_official_backed
+        ):
             reason = "gate1_no_visitor_facts: visitor cannot teach prices, surfaces, availability, or subsidies"
             aid = _insert_audit_row(ctype, clean_term, lang_tag, target_concept, proposed_answer, source_ref, distinct_sessions, "rejected", reason, None, None)
             rejected_cnt += 1

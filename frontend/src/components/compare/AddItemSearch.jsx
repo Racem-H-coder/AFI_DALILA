@@ -41,7 +41,7 @@ export default function AddItemSearch({ zones }) {
   };
 
   return (
-    <div className="relative w-full max-w-md">
+    <div className="relative z-40 w-full max-w-md">
       <label className="relative block">
         <span className="sr-only">{t('compare.add')}</span>
         <SearchIcon size={16} className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden />
@@ -66,7 +66,7 @@ export default function AddItemSearch({ zones }) {
         />
       </label>
       {open && (
-        <ul id={listId} role="listbox" className="absolute z-30 mt-1 max-h-72 w-full overflow-y-auto rounded-xl border border-afi-mist bg-white py-1 shadow-lift">
+        <ul id={listId} role="listbox" className="absolute start-0 top-full z-50 mt-1 max-h-72 w-full overflow-y-auto overscroll-contain rounded-xl border border-afi-mist bg-white py-1 shadow-lift">
           {matches.map((z, i) => {
             const inCmp = isCompared(zoneKey(z.code_zone));
             return (

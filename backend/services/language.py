@@ -11,12 +11,39 @@ Extensible to dz, ly, de, tr via backend.config.LANGUAGE_REGISTRY.
 from __future__ import annotations
 
 import re
+import threading
+from functools import lru_cache
 from typing import Any
 
-from backend.services.derja import normalize_tunisian_query, transliterate_arabizi_to_arabic
+from backend.services.derja import is_protected_code, normalize_tunisian_query, transliterate_arabizi_to_arabic
 
 ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
 LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+TEXT_LANGUAGE_CODES = frozenset('af ar bg bn ca cs cy da de el en es et fa fi fr gu he hi hr hu id it ja kn ko lt lv mk ml mr ne nl no pa pl pt ro ru sk sl so sq sv sw ta te th tl tr uk ur vi zh-cn zh-tw tn dz ly'.split())
+_FACTORY = None
+_FACTORY_LOCK = threading.Lock()
+
+@lru_cache(maxsize=512)
+def _broad_language(text: str) -> tuple[str, float]:
+    """Local deterministic fallback. Scores are diagnostics, not calibration."""
+    global _FACTORY
+    try:
+        from langdetect.detector_factory import DetectorFactory, PROFILES_DIRECTORY
+        if _FACTORY is None:
+            with _FACTORY_LOCK:
+                if _FACTORY is None:
+                    factory = DetectorFactory()
+                    factory.seed = 0
+                    factory.load_profile(PROFILES_DIRECTORY)
+                    _FACTORY = factory
+        detector = _FACTORY.create()
+        detector.append(text[:500])
+        results = detector.get_probabilities()
+        if results and results[0].prob >= .80 and (len(results) < 2 or results[0].prob - results[1].prob >= .30):
+            return results[0].lang, float(results[0].prob)
+    except Exception:
+        return 'und', 0.0
+    return 'und', 0.0
 # Arabizi digit-in-word pattern (e.g., n7eb, 7achti, 3andi, 9at3a, 9addeh, 5edma)
 ARABIZI_WORD_RE = re.compile(r"\b(?:[a-z]*[235789][a-z]+|[a-z]+[235789][a-z]*)\b", flags=re.I)
 
@@ -32,10 +59,21 @@ TUNISIAN_ARABIZI_MARKERS = {
 }
 
 TUNISIAN_ARABIC_MARKERS = {
-    "فماش", "فما", "برشا", "شنوة", "شني", "شنية", "نحب", "حاجتي", "عندي", "وين", "قداش",
+    "فماش", "فمش", "فما", "برشا", "شنوة", "شني", "شنية", "نحب", "حاجتي", "عندي", "وين", "قداش",
     "باهي", "بربي", "يعيشك", "متاع", "تاع", "بلاصة", "نلوج", "نشري", "قريب", "عسلامة",
     "كيفاش", "علاش", "توا", "برشة", "مانيش", "مافماش", "هكا", "هكة", "زادة",
     "شكون", "يعاونني", "يعاوني", "نلقى", "نبدأ",
+}
+
+GERMAN_MARKERS = {
+    "ich", "suche", "brauche", "industriegrundstück", "grundstück", "gewerbegebiet",
+    "industriegebiet", "preis", "kosten", "förderung", "subvention", "tunesien",
+    "bitte", "hallo", "guten", "wie", "wo", "welche", "dokumente", "unterlagen",
+}
+
+TURKISH_MARKERS = {
+    "merhaba", "sanayi", "arsa", "arazi", "bölge", "bölgesi", "fiyat", "maliyet",
+    "teşvik", "tunus", "istiyorum", "arıyorum", "belgeler", "nasıl", "nerede", "kaç",
 }
 
 STANDARD_ARABIC_MARKERS = {
@@ -44,7 +82,8 @@ STANDARD_ARABIC_MARKERS = {
 }
 
 ENGLISH_MARKERS = {
-    "the", "need", "want", "looking", "help", "me", "invest", "business", "hello", "hi",
+    "i", "the", "we", "to", "in", "of", "is", "are", "do", "does", "have", "get", "about", "contract",
+    "my", "our", "your", "this", "that", "need", "want", "looking", "help", "me", "invest", "business", "hello", "hi",
     "thanks", "thank", "goodbye", "bye", "cheapest", "cheap", "foreign", "difficult", "investor", "tunisia",
     "property", "workshop", "warehouse", "space", "build", "food", "sqm", "subsidies",
     "mortg", "auct", "subsi", "indus",
@@ -52,6 +91,7 @@ ENGLISH_MARKERS = {
     "subsidy", "incentive", "bank", "loan", "mortgage", "how", "what", "where", "which",
     "please", "project", "factory", "available", "compare", "cost", "with", "for", "from",
     "can", "could", "would", "buy", "purchase", "certificate", "copy",
+    "show", "give", "list", "recommend", "details", "more", "solar", "recycling", "logistics",
 }
 
 FRENCH_MARKERS = {
@@ -61,6 +101,7 @@ FRENCH_MARKERS = {
     "comment", "quel", "quelle", "quels", "quelles", "combien", "pour", "dans", "avec", "une",
     "des", "les", "mon", "ma", "mes", "acheter", "acquérir", "enchères", "mainlevée", "leasing",
     "bonjour", "salut", "merci", "projet", "usine", "surface", "superficie", "dossier",
+    "juste", "recommandation", "recommendation", "recommande", "propose", "donnez", "donne", "code", "recette",
 }
 
 # Phrase-level Arabizi -> Arabic dictionary for natural Tunisian TTS (ar-TN-ReemNeural)
@@ -184,6 +225,11 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
             "confidence": 1.0,
         }
 
+    short_greeting = re.sub(r'[.!?؟,]+$', '', raw.casefold()).strip()
+    greeting_code = {'hallo':'de', 'guten tag':'de', 'merhaba':'tr', 'hola':'es', 'ciao':'it', 'buongiorno':'it'}.get(short_greeting)
+    if greeting_code:
+        return {'lang': greeting_code, 'script': 'latin', 'rtl': False, 'confidence': .9}
+
     # Case 0: Consult fast (< 2 ms) Tunisian Derja normalizer & lexicon bridge
     derja_info = normalize_tunisian_query(raw)
     if derja_info["is_tunisian"]:
@@ -201,6 +247,26 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
         }
 
     # Case 1: Primarily Arabic script -> distinguish Tunisian Arabic (tn) vs Standard Arabic (ar)
+    words_unicode = re.findall(r'[^\W\d_]+', raw, flags=re.UNICODE)
+    low_words = {w.casefold() for w in words_unicode}
+    es_hits = len(low_words & {'hola', 'necesito', 'quiero', 'busco', 'comprar', 'presupuesto', 'terrenos', 'parcela', 'cuánto'})
+    it_hits = len(low_words & {'buongiorno', 'vorrei', 'cerco', 'acquistare', 'industriale', 'terreni', 'quanto'})
+    if es_hits >= 1 and es_hits > it_hits and (es_hits >= 2 or 'terreno' in low_words):
+        return {'lang': 'es', 'script': 'latin', 'rtl': False, 'confidence': .9}
+    if it_hits >= 1 and it_hits > es_hits and (it_hits >= 2 or 'terreno' in low_words):
+        return {'lang': 'it', 'script': 'latin', 'rtl': False, 'confidence': .9}
+    de_strong = len(low_words & GERMAN_MARKERS) >= 2
+    tr_strong = len(low_words & TURKISH_MARKERS) >= 2
+    if de_strong:
+        return {'lang':'de', 'script':'latin', 'rtl':False, 'confidence':.9}
+    if tr_strong:
+        return {'lang':'tr', 'script':'latin', 'rtl':False, 'confidence':.9}
+    core_language_cues = max(len(low_words & ENGLISH_MARKERS), len(low_words & FRENCH_MARKERS))
+    if (len(words_unicode) >= 5 and len(raw) >= 24 and core_language_cues < 2) or re.search(r'[\u0400-\u052f\u0900-\u097f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]', raw):
+        broad_lang, broad_score = _broad_language(raw)
+        if broad_lang not in ('und', 'ar', 'fr', 'en'):
+            return {'lang': broad_lang, 'script': 'arabic' if broad_lang in ('fa', 'ur') else 'hebrew' if broad_lang == 'he' else 'unicode' if lat_chars == 0 else 'latin', 'rtl': broad_lang in ('he', 'fa', 'ur'), 'confidence': broad_score}
+
     if ar_chars > 0 and ar_chars >= lat_chars:
         tokens = set(re.findall(r"[\u0600-\u06FF]+", raw))
         tn_hits = sum(1 for m in TUNISIAN_ARABIC_MARKERS if m in tokens or m in raw)
@@ -217,20 +283,24 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
     en_hits = sum(1 for w in words if w in ENGLISH_MARKERS)
     fr_hits = sum(1 for w in words if w in FRENCH_MARKERS)
 
-    # Check Arabizi digit-words (excluding surface/metric tokens like 3000m2, m2, 85%, a1, 50dt)
+    # Check Arabizi digit-words (excluding surface/metric/tech/road codes via shared protected-code rules)
+    raw_protected = {
+        t.lower() for t in re.findall(r"[A-Za-z0-9]+", raw)
+        if is_protected_code(t)
+    }
     arabizi_digit_words = [
         w for w in ARABIZI_WORD_RE.findall(lower)
-        if not re.match(r"^(?:\d+m2|m2|a\d|gp\d|rn\d|\d+dt|\d+km|\d+k)$", w)
+        if not is_protected_code(w) and w not in raw_protected
     ]
     tn_lex_hits = sum(
         1 for w in word_set
-        if w in TUNISIAN_ARABIZI_MARKERS and len(w) >= 2 and not (w == "win" and en_hits >= 2 and not arabizi_digit_words)
+        if w in TUNISIAN_ARABIZI_MARKERS and len(w) >= 2 and not (w == "win" and en_hits >= 1 and not arabizi_digit_words)
     )
     # Single-letter 'f' only counts if paired with another Tunisian cue or city
     if arabizi_digit_words or tn_lex_hits >= 2 or (
         tn_lex_hits == 1 and any(
-            w in word_set and not (w == "win" and en_hits >= 2)
-            for w in ("n7eb", "7achti", "3andi", "barcha", "chnowa", "chnoua", "9addeh", "fama", "famma", "fammech", "9at3a", "gat3a", "brabbi", "nlawej", "win", "marhba", "kifech", "kifesh", "a5ess", "enty")
+            w in word_set and not (w == "win" and en_hits >= 1)
+            for w in ("n7eb", "nheb", "7achti", "hachti", "3andi", "barcha", "chnowa", "chnoua", "9addeh", "fama", "famma", "fammech", "famech", "famechi", "fammachi", "9at3a", "gat3a", "bo93a", "brabbi", "nlawej", "nfarkes", "win", "marhba", "kifech", "kifesh", "a5ess", "enty")
         )
     ):
         conf = 0.95 if arabizi_digit_words else 0.88
@@ -239,6 +309,13 @@ def detect_language_and_script(text: str, forced_lang: str | None = None) -> dic
     # French accents are strong cues for French
     if re.search(r"[éèêëàâçîïôùûüœ]", lower):
         fr_hits += 2
+
+    de_hits = sum(1 for w in words if w in GERMAN_MARKERS) + (2 if re.search(r"[äöüß]", lower) else 0)
+    tr_hits = sum(1 for w in words if w in TURKISH_MARKERS) + (2 if re.search(r"[ğşçıİ]", raw) else 0)
+    if de_hits >= 2 and de_hits > fr_hits and de_hits > en_hits:
+        return {"lang": "de", "script": "latin", "rtl": False, "confidence": min(0.95, 0.75 + 0.05 * de_hits)}
+    if tr_hits >= 2 and tr_hits > fr_hits and tr_hits > en_hits:
+        return {"lang": "tr", "script": "latin", "rtl": False, "confidence": min(0.95, 0.75 + 0.05 * tr_hits)}
 
     if en_hits > fr_hits and en_hits >= 1:
         return {"lang": "en", "script": "latin", "rtl": False, "confidence": min(0.95, 0.72 + 0.06 * en_hits)}

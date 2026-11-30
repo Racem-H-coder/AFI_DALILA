@@ -14,7 +14,7 @@ export const DATA_MODE = import.meta.env.VITE_DATA_MODE === 'mock' ? 'mock' : 'l
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
 // Languages the backend chat accepts as `lang` (main.py _VALID_CHAT_LANGS).
-const BACKEND_CHAT_LANGS = new Set(['auto', 'fr', 'en', 'ar', 'tn']);
+const BACKEND_CHAT_LANGS = new Set('auto af ar bg bn ca cs cy da de el en es et fa fi fr gu he hi hr hu id it ja kn ko lt lv mk ml mr ne nl no pa pl pt ro ru sk sl so sq sv sw ta te th tl tr uk ur vi zh-cn zh-tw tn dz ly'.split(' '));
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -35,7 +35,7 @@ export class ApiError extends Error {
   }
 }
 
-async function http(path, { method = 'GET', body, raw = false, form, admin = false, query } = {}) {
+async function http(path, { method = 'GET', body, raw = false, form, admin = false, query, signal, timeoutMs = 15000 } = {}) {
   const headers = {};
   if (body && !form) headers['Content-Type'] = 'application/json';
   if (admin && adminToken.get()) headers['X-AFI-Admin-Token'] = adminToken.get();
@@ -49,7 +49,7 @@ async function http(path, { method = 'GET', body, raw = false, form, admin = fal
   }
   let res;
   try {
-    res = await fetch(url, { method, headers, body: form || (body ? JSON.stringify(body) : undefined) });
+    res = await fetch(url, { method, headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs), body: form || (body ? JSON.stringify(body) : undefined) });
   } catch {
     throw new ApiError(0, 'network');
   }
@@ -96,19 +96,100 @@ export function normalizeZone(z) {
   };
 }
 
-// ---------- Conversation (POST /carte/chatbot) ----------
-export async function sendChat({ message, history, lang, contexte }) {
-  const payload = {
+// ---------- Conversation (POST /carte/chatbot & POST /carte/chatbot/stream) ----------
+export function buildChatPayload({ message, history, lang, contexte }) {
+  return {
     message: String(message).slice(0, 500),
-    history: (history || []).slice(-20).map((m) => ({ role: m.role, content: m.content })),
+    history: (history || []).slice(-20).map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 4000) })),
     // The chat always sends 'auto' (ChatPanel): the backend detects the language
     // and script of each message and replies in it (arabizi → arabizi, BF3).
     // Any other value is only forwarded if the backend accepts it (fr/en/ar/tn).
     lang: BACKEND_CHAT_LANGS.has(lang) ? lang : 'auto',
-    contexte: contexte || {},
+    contexte: { ...contexte, request_id: contexte?.request_id || globalThis.crypto.randomUUID() },
   };
-  if (DATA_MODE === 'live') return http('/carte/chatbot', { method: 'POST', body: payload });
+}
+
+export async function sendChat({ message, history, lang, contexte, signal }) {
+  const payload = buildChatPayload({ message, history, lang, contexte });
+  if (DATA_MODE === 'live') return http('/carte/chatbot', { method: 'POST', body: payload, signal });
   return mockChat(payload);
+}
+
+export async function sendChatStream({ message, history, lang, contexte, signal }, { onToken } = {}) {
+  const started = performance.now();
+  const payload = buildChatPayload({ message, history, lang, contexte });
+  if (DATA_MODE !== 'live') {
+    const res = await mockChat(payload);
+    if (res?.message) onToken?.(res.message);
+    return res;
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/carte/chatbot/stream`, {
+      method: 'POST',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail;
+      try { detail = (await res.json()).detail; } catch { detail = 'Request failed'; }
+      throw new ApiError(res.status, detail);
+    }
+    if (!res.body) {
+      return sendChat({ ...payload, signal });
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalPayload = null;
+
+    const processBlock = (rawBlock) => {
+      const lines = rawBlock.split(/\r?\n/);
+      let eventName = 'message';
+      const dataLines = [];
+      for (const line of lines) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+      }
+      if (!dataLines.length) return;
+      const dataStr = dataLines.join('\n');
+      let parsed = null;
+      try {
+        parsed = JSON.parse(dataStr);
+      } catch {
+        return;
+      }
+      if (eventName === 'token' && parsed?.delta) {
+        onToken?.(parsed.delta);
+      } else if (eventName === 'done') {
+        finalPayload = parsed;
+      } else if (eventName === 'error') {
+        throw new Error(parsed?.detail || 'stream_error');
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        if (block.trim()) processBlock(block);
+      }
+    }
+    if (buffer.trim()) processBlock(buffer);
+    if (finalPayload) return finalPayload;
+    return sendChat({ ...payload, signal });
+  } catch (err) {
+    if (signal?.aborted || err instanceof ApiError || err?.name === 'AbortError' || err?.name === 'TimeoutError' || performance.now() - started > 4000) throw err;
+    return sendChat({ ...payload, signal });
+  }
 }
 
 // ---------- Feedback (POST /api/feedback) ----------
@@ -119,16 +200,29 @@ export async function sendFeedback({ log_id, avis, commentaire }) {
 }
 
 // ---------- Voice (POST /api/voice/stt, /api/voice/tts) ----------
-export async function transcribe(blob, lang) {
+export async function transcribe(blob, lang, { signal } = {}) {
   const form = new FormData();
   form.append('audio', blob, 'question.webm');
   if (lang) form.append('lang', lang);
-  return http('/api/voice/stt', { method: 'POST', form });
+  return http('/api/voice/stt', { method: 'POST', form, signal, timeoutMs: 17000 });
+}
+
+// Business-only insights. All routes use the existing staff authentication boundary.
+export const getClientSummary = () => http('/api/admin/analytics/summary', { admin: true });
+export const getClients = () => http('/api/admin/analytics/clients', { admin: true });
+export const getClientDetail = (id) => http(`/api/admin/analytics/clients/${encodeURIComponent(id)}`, { admin: true });
+export const recordClientOutcome = (id, body) => http(`/api/admin/analytics/clients/${encodeURIComponent(id)}/outcome`, { method: 'PATCH', body, admin: true });
+export async function exportClients() {
+  const res = await http('/api/admin/analytics/export.csv', { raw: true, admin: true });
+  return res.blob();
 }
 
 /** Returns an object URL for MP3 audio, or null when the backend falls back to text. */
-export async function synthesize({ text, lang, script }) {
-  const res = await http('/api/voice/tts', { method: 'POST', body: { text, lang, script }, raw: true });
+export async function synthesize({ text, lang, script, reply_id, session_id }) {
+  const body = { text: text || '', lang: lang || 'fr', script: script || 'latin' };
+  if (reply_id) body.reply_id = reply_id;
+  if (session_id) body.session_id = session_id;
+  const res = await http('/api/voice/tts', { method: 'POST', body, raw: true });
   const type = res.headers.get('content-type') || '';
   if (!type.includes('audio')) return null;
   return URL.createObjectURL(await res.blob());

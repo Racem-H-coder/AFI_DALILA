@@ -66,6 +66,31 @@ export function parseMessage(text) {
 export default function MessageContent({ text, onChoice, disabled, onNavigate }) {
   const { t, navigate } = useApp();
   const { lines, choices, pdfs } = parseMessage(text);
+  const tableRow = (nodes) => {
+    if (!nodes.every((n) => n.type === 'text')) return null;
+    const raw = nodes.map((n) => n.value).join('').trim();
+    if (!raw.startsWith('|') || !raw.endsWith('|')) return null;
+    return raw.slice(1, -1).split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, '|'));
+  };
+  const tables = new Map();
+  const tableLines = new Set();
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    const headers = tableRow(lines[i]);
+    const separator = tableRow(lines[i + 1]);
+    if (!headers || headers.length < 2 || separator?.length !== headers.length
+      || !separator.every((cell) => /^:?-{3,}:?$/.test(cell))) continue;
+    const rows = [];
+    let end = i + 2;
+    while (end < lines.length) {
+      const row = tableRow(lines[end]);
+      if (!row || row.length !== headers.length) break;
+      rows.push(row);
+      end += 1;
+    }
+    tables.set(i, { headers, rows });
+    for (let j = i + 1; j < end; j += 1) tableLines.add(j);
+    i = end - 1;
+  }
   const go = (path, params) => {
     onNavigate?.();
     navigate(path, params);
@@ -74,6 +99,22 @@ export default function MessageContent({ text, onChoice, disabled, onNavigate })
   return (
     <div className="space-y-1.5">
       {lines.map((nodes, li) => {
+        if (tableLines.has(li)) return null;
+        const table = tables.get(li);
+        if (table) return (
+          <div key={li} className="max-w-full overflow-x-auto rounded-lg border border-afi-mist">
+            <table className="w-full border-collapse text-start text-sm">
+              <thead className="bg-afi-ice text-afi-deep">
+                <tr>{table.headers.map((cell, ci) => <th key={ci} scope="col" className="px-3 py-2 text-start font-bold">{renderInline(cell, `${li}-head-${ci}`)}</th>)}</tr>
+              </thead>
+              <tbody>{table.rows.map((row, ri) => (
+                <tr key={ri} className="border-t border-afi-mist">
+                  {row.map((cell, ci) => <td key={ci} className="px-3 py-2 align-top">{renderInline(cell, `${li}-${ri}-${ci}`)}</td>)}
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        );
         const first = nodes[0];
         const bullet = first?.type === 'text' && /^\s*[-·•]\s/.test(first.value);
         const indent = first?.type === 'text' && /^\s{2,}/.test(first.value);

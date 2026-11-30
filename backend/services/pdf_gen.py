@@ -246,7 +246,7 @@ def generate_predossier_pdf(
         ]
         for z in zones[:6]:
             prix = f"{z.get('prix_m2_dt')} DT/m²" if z.get("prix_m2_dt") else "Sur demande"
-            dr = "Oui (jusqu'à 85 % APII)" if z.get("zone_devReg") == 1 else "Standard"
+            dr = "Oui (incitations de développement régional, voir TIA)" if z.get("zone_devReg") == 1 else "Standard"
             z_rows.append(
                 [
                     Paragraph(_safe_pdf_text(f"{z.get('zone_name_fr', '')} ({z.get('code_zone', '')})"), cell_style),
@@ -275,7 +275,7 @@ def generate_predossier_pdf(
     # Incentives & Required documents checklist
     story.append(Paragraph("3. Incitations &amp; Pièces usuelles pour l'acquisition d'un lot AFI", h2_style))
     checklist = [
-        "• <b>Subvention Développement Régional :</b> déduction APII pouvant atteindre jusqu'à 85 % du prix du terrain (selon zone et éligibilité officielle du projet).",
+        "• <b>Incitations de Développement Régional (TIA) :</b> selon la zone de développement régional (1 ou 2) définie par la TIA et l'éligibilité du projet — prime d'investissement, prise en charge jusqu'à 85 % des dépenses de travaux d'infrastructure dans la limite de 10 % du coût du projet (plafond 1 million TND), exonérations fiscales et sociales (source : https://tia.gov.tn/fr/pourquoi-la-tunisie/package-dincitation-general/).",
         "• <b>Pièces de base :</b> demande d'acquisition de lot, attestation de déclaration d'investissement (APII / APIA / TIA), étude technico-économique sommaire, copie CIN / RNE du représentant légal.",
         "• <b>Contact officiel AFI :</b> 9 et 13 rue Chott Mariem, Montplaisir, 1002 Tunis Belvédère — Tél : +216 71 124 260 — https://www.afi.nat.tn",
     ]

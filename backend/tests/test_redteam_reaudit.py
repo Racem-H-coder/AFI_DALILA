@@ -152,7 +152,7 @@ def test_corpus_incomplete_words(api, message, need):
     elif need in {"qualify", "clarify", "surface"}:
         assert clarification(b), "Needs a useful guided question with buttons"
     elif need == "subsidy":
-        assert clarification(b) or ("85" in b["message"] and re.search(r"jusqu|up to|تصل|7atta", b["message"], re.I)), "Lost subsidy intent or unconditional percentage"
+        assert clarification(b) or ("85" in b["message"] and re.search(r"tia|zone\s*1|zone\s*2|jusqu|up to|تصل|7atta", b["message"], re.I)), "Lost subsidy intent or unconditional percentage"
     elif need == "port":
         assert clarification(b) or (b["zones"] and all(any(c["type"] == "port" for c in z.get("commodities", [])) for z in b["zones"])), "Port intent not handled"
 
@@ -437,6 +437,8 @@ def test_learning_rollback_keeps_later_independent_addition(api, learning_isolat
 
 
 def test_pii_is_removed_before_llm_request(api, monkeypatch):
+    # The LLM rewrite path is opt-in (CHAT_REWRITE_ENABLED); this test exercises that path.
+    monkeypatch.setattr(settings, "chat_rewrite_enabled", True)
     captured = []
     monkeypatch.setattr(settings, "llm_provider", "ollama")
     monkeypatch.setattr(settings, "ollama_model_tn", "audit_remote_derja")
@@ -712,6 +714,8 @@ def test_sources_reads_pdf_content_instead_of_binary_text(api, monkeypatch):
 
 
 def test_non_llm_provider_selection_remains_usable(api, monkeypatch):
+    # The LLM rewrite path is opt-in (CHAT_REWRITE_ENABLED); this test exercises that path.
+    monkeypatch.setattr(settings, "chat_rewrite_enabled", True)
     # Exercise the actual Gemini adapter with a mock SDK response and synthetic key.
     # No credential-dependent request is made, and simply returning a provider label cannot pass.
     from google import genai
@@ -732,6 +736,8 @@ def test_non_llm_provider_selection_remains_usable(api, monkeypatch):
 
 
 def test_llm_transport_timeout_has_clean_text_fallback(api, monkeypatch):
+    # The LLM rewrite path is opt-in (CHAT_REWRITE_ENABLED); this test exercises that path.
+    monkeypatch.setattr(settings, "chat_rewrite_enabled", True)
     import httpx
     class OfflineClient:
         def __init__(self,**kw): pass

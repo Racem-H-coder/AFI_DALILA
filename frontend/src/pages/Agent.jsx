@@ -5,6 +5,8 @@ import {
   DATA_MODE, addSource, adminToken, checkAdmin, getAudit, getSources, getUnrecognized, refreshSource, rollback, runLearning,
 } from '../services/api';
 import PageHeader from '../components/layout/PageHeader';
+import ClientInsights from '../components/ClientInsights';
+import { conversationCopy } from '../i18n/conversation';
 
 // AFI staff area: after-the-fact supervision (BF12, BF15, BF21).
 // Learning publishes on its own; this page reads the log and can undo.
@@ -309,7 +311,7 @@ function TokenGate({ onDone, reason }) {
 }
 
 export default function Agent() {
-  const { t } = useApp();
+  const { t, lang } = useApp();
   const [tab, setTab] = useState('audit');
   const [authed, setAuthed] = useState(() => DATA_MODE !== 'live' || !!adminToken.get());
   const [reason, setReason] = useState(null);
@@ -344,6 +346,7 @@ export default function Agent() {
                   {t(l)}
                 </button>
               ))}
+              <button type="button" role="tab" aria-selected={tab === 'clients'} onClick={() => setTab('clients')} className={`rounded-xl px-4 py-2 text-sm font-semibold ${tab === 'clients' ? 'bg-afi-deep text-white' : 'bg-white text-slate-600'}`}>{conversationCopy(lang, 'clients')}</button>
               {DATA_MODE === 'live' && (
                 <button
                   type="button"
@@ -361,6 +364,7 @@ export default function Agent() {
             {tab === 'audit' && <Audit onAuthError={onAuthError} />}
             {tab === 'sources' && <Sources onAuthError={onAuthError} />}
             {tab === 'unrecognized' && <Unrecognized onAuthError={onAuthError} />}
+            {tab === 'clients' && <ClientInsights onAuthError={onAuthError} />}
           </>
         )}
       </div>

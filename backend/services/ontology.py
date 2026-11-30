@@ -194,7 +194,7 @@ PRESET_SPARQL_QUERIES: list[dict[str, str]] = [
     {
         "id": "dev_regional_near_port",
         "title": "Zones de développement régional proches d'un port",
-        "description": "Liste les zones industrielles classées développement régional (subvention jusqu'à 85 %) reliées à un port.",
+        "description": "Liste les zones industrielles classées développement régional (incitations de l'État selon la TIA) reliées à un port.",
         "query": """PREFIX afi: <https://afi.nat.tn/ontology/dalila#>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -265,18 +265,32 @@ def _normalize(text: str | None) -> str:
     return s
 
 
+_ONT_PROTECTED_TOKEN_RE = re.compile(
+    r"^(?:ii|iii|iv|iso\d+|b2b|b2c|b2g|c2b|3d|2d|4g|5g|a\d+|gp\d+|rn\d+|\d+m2|m2|\d+dt|\d+km|\d+ml|\d+h)$",
+    flags=re.I,
+)
+
+
 def _phonetic_normalize(text: str | None) -> str:
-    """Arabizi & spelling-resilient phonetic normalizer (9/q/k/g, 3/a, 7/h, ou/u, ch/sh, ph/f)."""
+    """Arabizi & spelling-resilient phonetic normalizer (9/q/k/g, 3/a, 7/h, ou/u, ch/sh, ph/f).
+    Preserves casing-invariant Roman numerals (ii/iii/iv) and protected technical/road codes.
+    """
     s = _normalize(text)
     if not s or re.search(r"[\u0600-\u06FF]", s):
         return s
-    s = s.replace("ph", "f").replace("ch", "sh").replace("ou", "u").replace("qu", "q")
-    s = s.replace("9", "q").replace("k", "q").replace("g", "q")
-    s = s.replace("3", "a").replace("2", "a").replace("7", "h").replace("5", "kh")
-    s = s.replace("y", "i").replace("z", "s")
-    # Collapse repeated characters (e.g., "sardiiine" -> "sardine")
-    s = re.sub(r"(.)\1+", r"\1", s)
-    return s
+    out_tokens: list[str] = []
+    for tok in s.split():
+        if _ONT_PROTECTED_TOKEN_RE.match(tok):
+            out_tokens.append(tok)
+            continue
+        t = tok.replace("ph", "f").replace("ch", "sh").replace("ou", "u").replace("qu", "q")
+        t = t.replace("9", "q").replace("k", "q").replace("g", "q")
+        t = t.replace("3", "a").replace("2", "a").replace("7", "h").replace("5", "kh")
+        t = t.replace("y", "i").replace("z", "s")
+        # Collapse repeated characters (e.g., "sardiiine" -> "sardine")
+        t = re.sub(r"(.)\1+", r"\1", t)
+        out_tokens.append(t)
+    return " ".join(out_tokens)
 
 
 def _add_labels(g: Graph, uri: URIRef, labels: dict[str, list[str]]) -> None:
@@ -655,31 +669,29 @@ def _create_base_graph() -> Graph:
     incitations: dict[str, dict[str, Any]] = {
         "SubventionDevRegional85": {
             "labels": {
-                "fr": ["Subvention développement régional jusqu'à 85 %", "subvention 85%", "prime terrain"],
-                "en": ["Regional development land subsidy up to 85%", "85% state subsidy"],
-                "ar": ["منحة التنمية الجهوية تصل إلى 85 %", "منحة 85%"],
-                "ar-TN": ["منحة 85%", "دعم الدولة على الأرض"],
-                "ar-DZ": ["منحة التنمية الجهوية"],
-                "ar-LY": ["منحة التنمية الجهوية"],
-                "de": ["Regionale Entwicklungsförderung bis zu 85 %", "Förderung"],
-                "tr": ["Bölgesel kalkınma hibesi %85'e kadar", "teşvik"],
-                "tn-Latn": ["subvention 85%", "min7a 85%"],
+                "fr": ["Incitations de développement régional (TIA)", "incitations développement régional"],
+                "en": ["Regional development incentives (TIA)", "state regional incentives"],
+                "ar": ["حوافز التنمية الجهوية (TIA)", "منحة التنمية الجهوية"],
+                "ar-TN": ["حوافز التنمية الجهوية (TIA)", "امتيازات التنمية الجهوية"],
+                "ar-DZ": ["حوافز التنمية الجهوية (TIA)"],
+                "ar-LY": ["حوافز التنمية الجهوية (TIA)"],
+                "de": ["Regionale Entwicklungsanreize (TIA)", "Förderung"],
+                "tr": ["Bölgesel kalkınma teşvikleri (TIA)", "teşvik"],
+                "tn-Latn": ["imtiyezet tanmiya jihawiya", "min7a tanmiya jihawiya"],
             },
-            "max_pct": 85,
-            "org": "APII",
+            "org": "TIA",
         },
         "DeductionAPII": {
             "labels": {
-                "fr": ["Déduction APII sur le prix du terrain", "déduction APII"],
-                "en": ["APII deduction on land price"],
-                "ar": ["تخفيض وكالة النهوض بالصناعة على ثمن الأرض"],
-                "ar-TN": ["تخفيض APII"],
-                "de": ["APII-Grundstückszuschuss"],
-                "tr": ["APII arsa indirimi"],
-                "tn-Latn": ["deduction apii", "ta5fidh apii"],
+                "fr": ["Incitations de développement régional (TIA)", "accompagnement APII"],
+                "en": ["Regional development incentives (TIA)", "APII investment support"],
+                "ar": ["حوافز التنمية الجهوية (TIA)", "مرافقة وكالة النهوض بالصناعة"],
+                "ar-TN": ["حوافز التنمية الجهوية (TIA)", "مرافقة APII"],
+                "de": ["Regionale Entwicklungsanreize (TIA)"],
+                "tr": ["Bölgesel kalkınma teşvikleri (TIA)"],
+                "tn-Latn": ["imtiyezet tanmiya jihawiya", "moraf9a apii"],
             },
-            "max_pct": 85,
-            "org": "APII",
+            "org": "TIA",
         },
         "ExonerationFiscale10Ans": {
             "labels": {
@@ -925,7 +937,9 @@ class DalilaOntology:
             return [(orig, uri, lang, 1.0, "exact") for orig, uri, lang in self._exact_map[token]]
 
         phon = _phonetic_normalize(token)
-        if len(phon) >= 3 and phon in self._phonetic_map:
+        # Short Arabic words change meaning with one letter ('اسمك' your name vs 'سمك' fish): no letter dropping.
+        is_short_arabic = len(token) <= 5 and bool(re.search(r"[؀-ۿ]", token))
+        if len(phon) >= 3 and phon in self._phonetic_map and not (is_short_arabic and len(phon) < len(token)):
             return [(orig, uri, lang, 0.92, "phonetic") for orig, uri, lang in self._phonetic_map[phon]]
 
         if len(token) < 4:
@@ -933,7 +947,7 @@ class DalilaOntology:
 
         # Fuzzy match on normalized single-word vocabulary
         best_hits: list[tuple[str, URIRef, str, float, str]] = []
-        close = difflib.get_close_matches(token, self._single_vocab, n=2, cutoff=0.78)
+        close = difflib.get_close_matches(token, self._single_vocab, n=2, cutoff=0.9 if is_short_arabic else 0.78)
         for cand in close:
             ratio = round(difflib.SequenceMatcher(None, token, cand).ratio(), 3)
             for orig, uri, lang in self._exact_map[cand]:
@@ -943,7 +957,7 @@ class DalilaOntology:
 
         # Fuzzy match on phonetic vocabulary (catches 'sfeks' -> 'sfax' / 'hypotek' -> 'hypothek')
         if len(phon) >= 4:
-            close_p = difflib.get_close_matches(phon, self._phonetic_vocab, n=2, cutoff=0.76)
+            close_p = difflib.get_close_matches(phon, self._phonetic_vocab, n=2, cutoff=0.9 if is_short_arabic else 0.76)
             for cand_p in close_p:
                 ratio = round(difflib.SequenceMatcher(None, phon, cand_p).ratio() * 0.95, 3)
                 for orig, uri, lang in self._phonetic_map[cand_p]:
@@ -1012,7 +1026,7 @@ class DalilaOntology:
             )
         return out
 
-    def semantic_analyze(self, text: str) -> dict[str, Any]:
+    def semantic_analyze(self, text: str, *, allow_fuzzy_sectors: bool = True) -> dict[str, Any]:
         """Ultra-fast (< 50 ms warm) multilingual semantic analysis + BF20 graph reasoning.
         Strictly filters <= 2-char tokens and common FR/EN/AR/TN stopwords to prevent false positives.
         """
@@ -1024,6 +1038,10 @@ class DalilaOntology:
         matched_uris: set[URIRef] = set()
 
         def _record(uri: URIRef, orig: str, lang: str, conf: float, mtype: str) -> None:
+            # Grounded retail/service context contradicts fuzzy sector guesses
+            # such as hanout -> hout (fish). Exact evidence remains available.
+            if not allow_fuzzy_sectors and self._family_cache.get(uri) == 'SecteurActivite' and mtype.startswith('fuzzy'):
+                return
             if uri in matched_uris:
                 return
             matched_uris.add(uri)
@@ -1044,8 +1062,10 @@ class DalilaOntology:
             if f" {norm_lbl} " in padded:
                 _record(uri, orig_lbl, lang, 1.0, "exact_phrase")
 
-        # 2. Single tokens (exact -> phonetic/Arabizi -> fuzzy)
+        # 2. Single tokens (exact -> phonetic/Arabizi -> fuzzy; skip protected tech/road/Roman codes)
         for tok in tokens:
+            if _ONT_PROTECTED_TOKEN_RE.match(tok):
+                continue
             for orig, uri, lang, conf, mtype in self._match_token(tok):
                 _record(uri, orig, lang, conf, mtype)
 
@@ -1294,11 +1314,15 @@ class DalilaOntology:
                 disjoint_pairs.add((c1, c2))
                 disjoint_pairs.add((c2, c1))
 
-        # Build transitive rdfs:subClassOf map
+        # Build transitive rdfs:subClassOf + symmetric owl:equivalentClass map
         super_map: dict[URIRef, set[URIRef]] = {}
         for sub, sup in fresh.subject_objects(RDFS.subClassOf):
             if isinstance(sub, URIRef) and isinstance(sup, URIRef):
                 super_map.setdefault(sub, set()).add(sup)
+        for c1, c2 in fresh.subject_objects(OWL.equivalentClass):
+            if isinstance(c1, URIRef) and isinstance(c2, URIRef):
+                super_map.setdefault(c1, set()).add(c2)
+                super_map.setdefault(c2, set()).add(c1)
 
         def _expand_types(direct_types: set[URIRef]) -> set[URIRef]:
             expanded = set(direct_types)
@@ -1333,16 +1357,52 @@ class DalilaOntology:
                 if found_conflict:
                     break
 
-        # R12: OWL FunctionalProperty contradiction check (distinct values on any owl:FunctionalProperty)
+        # OWL 2 RL FunctionalProperty check (respecting Open World Assumption!):
+        # - Functional DatatypeProperty with >1 distinct Literal -> contradiction.
+        # - Functional ObjectProperty with two URIRefs -> entails owl:sameAs (consistent UNLESS
+        #   explicitly owl:differentFrom or their combined types violate owl:disjointWith!).
+        different_pairs: set[tuple[URIRef, URIRef]] = set()
+        for a, b in fresh.subject_objects(OWL.differentFrom):
+            if isinstance(a, URIRef) and isinstance(b, URIRef):
+                different_pairs.add((a, b))
+                different_pairs.add((b, a))
+
         for prop in fresh.subjects(RDF.type, OWL.FunctionalProperty):
-            by_subj: dict[Any, set[Any]] = {}
+            is_datatype_prop = (prop, RDF.type, OWL.DatatypeProperty) in fresh
+            by_subj: dict[Any, list[Any]] = {}
             for s, o in fresh.subject_objects(prop):
-                by_subj.setdefault(s, set()).add(o)
+                by_subj.setdefault(s, []).append(o)
             for s, vals in by_subj.items():
-                if len(vals) > 1:
+                uniq = list(dict.fromkeys(vals))
+                if len(uniq) <= 1:
+                    continue
+                if is_datatype_prop or any(isinstance(v, Literal) for v in uniq):
                     errors.append(
-                        f"OWL FunctionalProperty contradiction: {s} has {len(vals)} distinct values for {prop}"
+                        f"OWL FunctionalProperty datatype contradiction: {s} has {len(uniq)} distinct literals for {prop}"
                     )
+                    continue
+                # ObjectProperty: check explicit owl:differentFrom or disjoint types on implied sameAs individuals
+                conflict = False
+                for i in range(len(uniq)):
+                    for j in range(i + 1, len(uniq)):
+                        a, b = uniq[i], uniq[j]
+                        if (a, b) in different_pairs:
+                            errors.append(
+                                f"OWL FunctionalProperty contradiction: {s} links {prop} to explicitly different individuals {a} and {b}"
+                            )
+                            conflict = True
+                            break
+                        if isinstance(a, URIRef) and isinstance(b, URIRef):
+                            ta = _expand_types(subj_types.get(a, set()))
+                            tb = _expand_types(subj_types.get(b, set()))
+                            if any((x, y) in disjoint_pairs for x in ta for y in tb):
+                                errors.append(
+                                    f"OWL FunctionalProperty contradiction: implied sameAs({a}, {b}) violates disjointness"
+                                )
+                                conflict = True
+                                break
+                    if conflict:
+                        break
 
         return {
             "valid": len(errors) == 0,

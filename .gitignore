@@ -17,3 +17,12 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 *.mp4
+
+# Private runtime business insights (including WAL/SHM)
+data/client_insights.db*
+
+# Generated test databases and local audit output
+backend/.qa_tmp/
+devhackatons.dalila_pytest_tmp/
+qa/tmp/
+qa/evidence_*.jsonl

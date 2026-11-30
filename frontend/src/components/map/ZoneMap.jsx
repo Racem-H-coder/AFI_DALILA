@@ -130,14 +130,14 @@ const ZoneMap = forwardRef(function ZoneMap(
       return map.current;
     },
     /** Animate the camera; resolves on the real 'moveend' event (no fixed timing). */
-    flyTo(latlng, zoom, { duration = 3.2 } = {}) {
+    flyTo(latlng, zoom, { duration = 0.85 } = {}) {
       return new Promise((resolve) => {
         const m = map.current;
         if (!m) return resolve();
         const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches || document.visibilityState !== 'visible';
         m.once('moveend', () => resolve());
         if (reduce) m.setView(latlng, zoom, { animate: false });
-        else m.flyTo(latlng, zoom, { duration, easeLinearity: 0.2 });
+        else m.flyTo(latlng, zoom, { duration, easeLinearity: 0.5 });
       });
     },
     fitBounds(coords, opts = {}) {
@@ -146,7 +146,7 @@ const ZoneMap = forwardRef(function ZoneMap(
         if (!m || !coords?.length) return resolve();
         m.once('moveend', () => resolve());
         const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches || document.visibilityState !== 'visible';
-        const o = { padding: [60, 60], duration: 1.6, ...opts };
+        const o = { padding: [60, 60], duration: 0.85, easeLinearity: 0.5, ...opts };
         if (o.animate === false || reduce) m.fitBounds(L.latLngBounds(coords), { ...o, animate: false });
         else m.flyToBounds(L.latLngBounds(coords), o);
       });
@@ -156,7 +156,7 @@ const ZoneMap = forwardRef(function ZoneMap(
     },
   }));
 
-  return <div ref={el} className={`h-full w-full ${className}`} />;
+  return <div ref={el} className={`relative isolate z-0 h-full w-full ${className}`} />;
 });
 
 export default ZoneMap;

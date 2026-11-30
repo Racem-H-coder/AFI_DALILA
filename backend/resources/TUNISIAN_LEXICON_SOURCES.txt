@@ -1,0 +1,39 @@
+Tunisian business vocabulary resources
+
+Active text source: Derja.Ninja (https://derja.ninja/)
+Attribution: Derja.Ninja
+License: Creative Commons Attribution-ShareAlike4.0 International.
+Terms: https://derja.ninja/about/
+License: https://creativecommons.org/licenses/by-sa/4.0/
+
+The generated tunisian_lexicon.json is an adapted text-only data file under the
+same CC BY-SA4.0 license. Application code licenses are not changed by this notice.
+Changes: actual entry headword, site-generated transliteration and actual English
+definition were extracted; examples, audio links/recordings and HTML were omitted.
+Each entry retains its primary source URL. Discovery response hashes are stored
+in the JSON source metadata. Search queries are never treated as definitions.
+
+Rebuild: python -m backend.db.import_derja_ninja
+Extend new reviewed query coverage: python -m backend.db.import_derja_ninja --extend
+No downloads or external model requests occur during ordinary chat.
+
+Verified here means the meaning was read from its actual primary dictionary
+entry; it does not mean every dictionary sense or business category has received
+a new native-speaker review. Multiple senses stay candidates. Phonetic-only
+matches are never marked semantic_verified and never silently change user text.
+Curated business rules require explicit production/sales/service context and
+do not decide the legal eligibility of a business for any particular AFI zone.
+
+Research-only resources, not included in the runtime data:
+- TUNICO, Prochazka et al.: https://www.oeaw.ac.at/acdh/research/linguistics/resources/dictionaries/tunico-dictionary
+  Its per-file XML license is CC BY-NC-SA3.0, overriding the containing repository's
+  default license. It was inspected for research, not merged into the active index.
+- TArC, Gugliotta/Dinarelli et al.: https://github.com/eligugliotta/tarc
+  CC BY-NC-SA4.0. Corpus was reviewed as a research reference, not vendored.
+- Tunisiya, McNeil/Faiza: https://www.tunisiya.org/
+  Research/educational corpus, not copied into the active index.
+
+The prior third-party English-query-to-first-search-result snapshot was rejected:
+its query keys were sometimes matched only in example sentences. It must not be
+used as a translation dictionary. The compatibility builder delegates exclusively
+to the primary-entry importer.

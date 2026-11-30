@@ -4,7 +4,7 @@ import {
   Volume2, VolumeX, X, MapPin, Languages, Hand,
 } from 'lucide-react';
 import { useApp } from '../../state/AppContext';
-import { DATA_MODE, sendChat, sendFeedback } from '../../services/api';
+import { buildChatPayload, DATA_MODE, sendChatStream, sendFeedback } from '../../services/api';
 import { useVoice } from '../../hooks/useVoice';
 import { LANG_BY_CODE } from '../../i18n/languages';
 import DalilaAvatar from './DalilaAvatar';
@@ -12,18 +12,35 @@ import MessageContent from './MessageContent';
 import MicConsent from './MicConsent';
 import { useA11y } from '../../a11y/A11yContext';
 import { useDraggableWindow } from '../../hooks/useDraggableWindow';
+import { conversationCopy, openingMessage } from '../../i18n/conversation';
 
 // Loaded only when "LSF" is first used (it brings Three.js).
 const DalilaSignView = React.lazy(() => import('./DalilaSignView'));
 
+const DETECTED_LANG_META = {
+  ...LANG_BY_CODE,
+  tn: { code: 'tn', native: 'تونسي (Derja)', speech: 'ar-TN' },
+  dz: { code: 'dz', native: 'الجزائرية', speech: 'ar-DZ' },
+  ly: { code: 'ly', native: 'الليبية', speech: 'ar-LY' },
+};
+
 const MAX = 500;
 const SESS_KEY = 'dalila.sessions';
 const CUR_KEY = 'dalila.currentSession';
-const uid = () => Math.random().toString(36).slice(2, 10);
+const uid = () => globalThis.crypto.randomUUID();
+
+function interruptMessages(messages) {
+  return messages.map((m, i) => m.streaming
+    ? { ...m, streaming: false, error: true, interrupted: true, retry: m.retry || messages[i - 1]?.content || '', content: '' }
+    : m);
+}
 
 function loadSessions() {
   try {
-    return JSON.parse(localStorage.getItem(SESS_KEY)) || [];
+    const saved = JSON.parse(localStorage.getItem(SESS_KEY));
+    return Array.isArray(saved)
+      ? saved.filter((s) => s && Array.isArray(s.messages)).map((s) => ({ ...s, messages: interruptMessages(s.messages) }))
+      : [];
   } catch {
     return [];
   }
@@ -92,6 +109,8 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const [sessions, setSessions] = useState(loadSessions);
   const [currentId, setCurrentId] = useState(() => localStorage.getItem(CUR_KEY) || null);
   const [input, setInput] = useState('');
+  const [pendingVoice, setPendingVoice] = useState(null);
+  const [allowInsights, setAllowInsights] = useState(() => localStorage.getItem('dalila.allowInsights') !== '0');
   const [busy, setBusy] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [autoRead, setAutoRead] = useState(() => localStorage.getItem('dalila.autoRead') === '1');
@@ -103,6 +122,12 @@ export default function ChatPanel({ variant = 'drawer' }) {
   // The floating window can be moved by its header (not the full-page chat).
   const win = useDraggableWindow({ enabled: variant === 'drawer', storageKey: 'dalila.chatPos' });
   const [signing, setSigning] = useState(null); // message signed by Dalila (LSF)
+  const requestGenRef = useRef(0);
+  const abortRef = useRef(null);
+  const busyRef = useRef(false);
+
+  useEffect(() => { localStorage.setItem('dalila.allowInsights', allowInsights ? '1' : '0'); }, [allowInsights]);
+  useEffect(() => () => { requestGenRef.current += 1; abortRef.current?.abort(); }, []);
 
   const session = useMemo(() => sessions.find((s) => s.id === currentId) || null, [sessions, currentId]);
   const messages = session?.messages || [];
@@ -121,25 +146,37 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const detectedLang = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const d = messages[i].meta?.detected_lang;
-      if (d && LANG_BY_CODE[d]) return d;
+      if (d) return d;
     }
     return null;
   }, [messages]);
-  // Dictated text is sent right away; if it can't be sent (a reply is still
-  // loading), it lands in the input so the user can send it with one click.
+  // Dictated text is sent right away with provenance='voice' so Dalila replies with voice + streaming text.
+  // If it can't be sent (a reply is still loading), it lands in the input so the user can send it with one click.
   const voice = useVoice({
     lang: detectedLang || lang,
-    onFinal: async (txt) => {
-      const sent = await sendRef.current?.(txt, { voice: true });
-      if (sent === false) setInput(txt);
+    onFinal: async (txt, voiceMeta = {}) => {
+      if (voiceMeta.needs_confirmation) {
+        setPendingVoice({ text: txt, meta: voiceMeta });
+        setInput(txt);
+        return;
+      }
+      const generation = requestGenRef.current;
+      const sent = await sendRef.current?.(txt, {
+        provenance: 'voice',
+        voiceLang: voiceMeta.detected_lang || null,
+        voiceScript: voiceMeta.script || null,
+        asrMeta: voiceMeta,
+      });
+      if (sent === false && generation === requestGenRef.current) setInput(txt);
     },
   });
 
-  // Auto-scroll on new content.
+  // Auto-scroll on new content & live streaming tokens.
+  const lastMsgLen = messages.length ? (messages[messages.length - 1]?.content?.length || 0) : 0;
   useEffect(() => {
     const el = listRef.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-  }, [messages.length, busy, voice.interim]);
+  }, [messages.length, lastMsgLen, busy, voice.interim, voice.transcribing]);
 
   // Prefill from other pages ("Ask Dalila about this property"), or a question
   // passed on by the voice assistant (sent right away, answer read aloud).
@@ -162,9 +199,49 @@ export default function ChatPanel({ variant = 'drawer' }) {
   const speakReplies = autoRead || a11y.settings.autoRead;
 
   const send = useCallback(
-    async (raw, opts = {}) => {
+    async (raw, { provenance = 'typed', voiceLang = null, voiceScript = null, asrMeta = null, voiceReviewed = false, retryMessage = null, speak = false } = {}) => {
       const text = String(raw || '').trim().slice(0, MAX);
-      if (!text || busy) return false;
+      if (!text || busyRef.current) return false;
+      // Accessibility commands ("agrandir le texte", "lis cette page"…) run locally:
+      // never sent to the backend. Dalila confirms in the conversation (and aloud
+      // when the command was dictated or automatic reading is on).
+      if (!retryMessage) {
+        const local = a11y.runCommand(text, { speak: provenance === 'voice' || speakReplies || speak });
+        if (local) {
+          let lsid = currentId;
+          let lbase = session;
+          if (!lbase) {
+            lbase = newSession();
+            lsid = lbase.id;
+            setCurrentId(lsid);
+          }
+          const localMsgs = [
+            { id: uid(), role: 'user', content: text, provenance, ts: Date.now() },
+            { id: uid(), role: 'assistant', content: local.reply || '✓', ts: Date.now(), meta: { local: true, detected_lang: local.lang } },
+          ];
+          setSessions((all) => {
+            const list = all.some((s) => s.id === lsid) ? all : [lbase, ...all];
+            return list.map((s) => (s.id === lsid
+              ? { ...s, title: s.title || text.slice(0, 60), messages: [...s.messages, ...localMsgs], updatedAt: Date.now() }
+              : s));
+          });
+          setInput('');
+          setPendingVoice(null);
+          return true;
+        }
+      }
+      // An older failed turn cannot be reinserted after the conversation has moved on.
+      if (retryMessage && session?.messages.at(-1)?.id !== retryMessage.id) return false;
+      if (!retryMessage && pendingVoice && provenance === 'typed') {
+        provenance = 'voice'; asrMeta = pendingVoice.meta; voiceReviewed = true;
+        voiceLang = asrMeta.detected_lang; voiceScript = asrMeta.script;
+      }
+      busyRef.current = true;
+      const gen = ++requestGenRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isVoiceTurn = provenance === 'voice';
+      const shouldAutoSpeak = isVoiceTurn || speakReplies || speak;
       let sid = currentId;
       let base = session;
       if (!base) {
@@ -173,68 +250,135 @@ export default function ChatPanel({ variant = 'drawer' }) {
         setSessions((all) => [base, ...all]);
         setCurrentId(sid);
       }
-      const userMsg = { id: uid(), role: 'user', content: text, ts: Date.now() };
-      const history = base.messages.filter((m) => !m.error);
+      const userMsg = retryMessage ? null : { id: uid(), role: 'user', content: text, provenance, ts: Date.now() };
+      const botId = retryMessage?.id || uid();
+      const retryIndex = retryMessage ? base.messages.findIndex((m) => m.id === retryMessage.id) : -1;
+      const retryUser = retryIndex > 0 && base.messages[retryIndex - 1].role === 'user' ? base.messages[retryIndex - 1] : null;
+      const history = (retryMessage ? base.messages.slice(0, retryIndex - (retryUser ? 1 : 0)) : base.messages)
+        .filter((m) => !m.error && !m.streaming);
+      const contexte = {
+        session_id: sid,
+        request_id: uid(),
+        analytics_consent: allowInsights,
+        recognition_id: asrMeta?.recognition_id || null,
+        asr_uncertainty: asrMeta?.uncertainty || null,
+        voice_reviewed: voiceReviewed,
+        page: route.path,
+        provenance: isVoiceTurn ? 'asr' : 'typed',
+        ...(context
+          ? {
+              zone: context.zoneId,
+              zone_id: context.zoneId,
+              lot: context.lotNum ?? null,
+              property: { kind: context.kind, reference: context.reference, zoneId: context.zoneId, name: context.name },
+            }
+          : {}),
+      };
+      // Keep the exact failed request, including its idempotency key. It may have
+      // completed server-side even if the browser never received the response.
+      const savedRequest = retryMessage?.retry_request;
+      const request = buildChatPayload(savedRequest?.contexte?.session_id === sid
+        ? savedRequest
+        : { message: text, history, lang: 'auto', contexte });
+      // The current consent choice also applies when retrying an older request.
+      // A changed payload needs a new key rather than reusing a different request.
+      if (request.contexte.analytics_consent !== allowInsights) {
+        request.contexte = { ...request.contexte, request_id: uid(), analytics_consent: allowInsights };
+      }
+      const streamingBotMsg = {
+        id: botId, role: 'assistant', content: '', streaming: true, provenance, ts: Date.now(), meta: {},
+        retry: text, retry_request: request,
+      };
       setSessions((all) => {
         const exists = all.some((s) => s.id === sid);
         const list = exists ? all : [base, ...all];
         return list.map((s) =>
-          s.id === sid ? { ...s, title: s.title || text.slice(0, 60), messages: [...s.messages, userMsg], updatedAt: Date.now() } : s
+          s.id === sid
+            ? {
+                ...s,
+                title: s.title || text.slice(0, 60),
+                messages: retryMessage
+                  ? s.messages.map((m) => (m.id === botId ? streamingBotMsg : m))
+                  // Only the latest failed turn remains retryable; don't persist
+                  // a copy of the entire request history on every old error.
+                  : [...s.messages.map(({ retry_request, ...m }) => m), userMsg, streamingBotMsg],
+                updatedAt: Date.now(),
+              }
+            : s
         );
       });
       setInput('');
-      // Accessibility commands ("agrandir le texte", "lis cette page"…) run locally:
-      // never sent to the backend. Dalila confirms in the conversation (and aloud
-      // when the command was dictated or automatic reading is on).
-      const local = a11y.runCommand(text, { speak: !!opts.voice || speakReplies });
-      if (local) {
-        patchSession(sid, (s) => ({
-          ...s,
-          messages: [
-            ...s.messages,
-            { id: uid(), role: 'assistant', content: local.reply || '✓', ts: Date.now(), meta: { local: true, detected_lang: local.lang } },
-          ],
-        }));
-        return true;
-      }
+      setPendingVoice(null);
       setBusy(true);
       voice.stopSpeaking();
+
       try {
-        const contexte = {
-          session_id: sid,
-          page: route.path,
-          ...(context
-            ? {
-                zone: context.zoneId,
-                lot: context.lotNum ?? null,
-                property: { kind: context.kind, reference: context.reference, zoneId: context.zoneId, name: context.name },
-              }
-            : {}),
-        };
-        // Always 'auto': the backend detects the language of this message and replies in it.
-        const res = await sendChat({ message: text, history, lang: 'auto', contexte });
-        const botMsg = {
-          id: uid(),
+        // Always 'auto': the backend detects the language of this message and streams the reply live.
+        const res = await sendChatStream(
+          { ...request, signal: controller.signal },
+          {
+            onToken: (delta) => {
+              if (gen !== requestGenRef.current) return;
+              patchSession(sid, (s) => ({
+                ...s,
+                messages: s.messages.map((m) => (m.id === botId ? { ...m, content: `${m.content}${delta}` } : m)),
+              }));
+              // Speech waits for the verified plan and its actual reply language in the done event.
+            },
+          }
+        );
+        if (gen !== requestGenRef.current) return false;
+        const finalBotMsg = {
+          id: botId,
           role: 'assistant',
           content: res.message,
+          streaming: false,
+          provenance,
           ts: Date.now(),
           meta: {
-            detected_lang: res.detected_lang, script: res.script, rtl: res.rtl, provider: res.provider,
-            latency_ms: res.latency_ms, log_id: res.log_id, sources: res.sources || [], action: res.action,
+            detected_lang: res.detected_lang,
+            reply_lang: res.reply_lang || res.detected_lang,
+            script: res.script,
+            rtl: res.rtl,
+            provider: res.provider,
+            latency_ms: res.latency_ms,
+            log_id: res.log_id,
+            sources: res.sources || [],
+            action: res.action,
+            zones: res.zones || [],
+            choices: res.choices || [],
+            pdf_inputs: res.pdf_inputs || null,
+            reply_id: res.reply_id || null,
+            session_id: sid,
           },
         };
-        patchSession(sid, (s) => ({ ...s, messages: [...s.messages, botMsg] }));
-        if (speakReplies || opts.speak) voice.speak(botMsg.id, botMsg.content, { replyLang: res.detected_lang, script: res.script });
-      } catch {
         patchSession(sid, (s) => ({
           ...s,
-          messages: [...s.messages, { id: uid(), role: 'assistant', error: true, retry: text, content: t('chat.error'), ts: Date.now() }],
+          messages: s.messages.map((m) => (m.id === botId ? finalBotMsg : m)),
+        }));
+        if (shouldAutoSpeak) {
+          voice.speak(finalBotMsg.id, finalBotMsg.content, {
+            replyLang: res.reply_lang || res.detected_lang,
+            script: res.script,
+            reply_id: res.reply_id,
+            session_id: sid,
+          });
+        }
+      } catch {
+        if (gen !== requestGenRef.current || controller.signal.aborted) return false;
+        patchSession(sid, (s) => ({
+          ...s,
+          messages: s.messages.map((m) =>
+            m.id === botId
+              ? { id: botId, role: 'assistant', error: true, retry: text, retry_request: request, provenance, content: t('chat.error'), ts: Date.now() }
+              : m
+          ),
         }));
       } finally {
-        setBusy(false);
+        if (gen === requestGenRef.current) { busyRef.current = false; setBusy(false); }
       }
     },
-    [busy, currentId, session, lang, context, route.path, speakReplies, voice, patchSession, t, a11y]
+    [currentId, session, lang, detectedLang, context, route.path, speakReplies, voice, patchSession, t, pendingVoice, allowInsights, a11y]
   );
   sendRef.current = send;
 
@@ -258,12 +402,19 @@ export default function ChatPanel({ variant = 'drawer' }) {
   };
 
   const retry = (msg) => {
-    patchSession(currentId, (s) => ({ ...s, messages: s.messages.filter((m) => m.id !== msg.id) }));
-    send(msg.retry);
+    send(msg.retry, { provenance: msg.provenance || 'typed', retryMessage: msg });
   };
 
   const startNew = () => {
+    requestGenRef.current += 1;
+    abortRef.current?.abort();
+    busyRef.current = false;
+    setBusy(false);
+    setPendingVoice(null);
+    setInput('');
+    voice.cancelListening();
     voice.stopSpeaking();
+    patchSession(currentId, (s) => ({ ...s, messages: interruptMessages(s.messages) }));
     const s = newSession();
     setSessions((all) => [s, ...all]);
     setCurrentId(s.id);
@@ -279,7 +430,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
   };
 
   const onKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent?.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       send(input);
     }
@@ -288,7 +439,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
 
   const isDrawer = variant === 'drawer';
   const shell = isDrawer
-    ? 'fixed inset-0 z-[1100] flex flex-col bg-white sm:inset-auto sm:bottom-5 sm:end-5 sm:h-[min(720px,calc(100vh-2.5rem))] sm:w-[420px] sm:rounded-3xl sm:border sm:border-afi-mist sm:shadow-lift'
+    ? 'fixed inset-0 z-[1300] flex flex-col bg-white sm:inset-auto sm:bottom-5 sm:end-5 sm:h-[min(720px,calc(100vh-2.5rem))] sm:w-[420px] sm:rounded-3xl sm:border sm:border-afi-mist sm:shadow-lift'
     : 'relative flex h-[calc(100vh-10rem)] min-h-[560px] flex-col overflow-hidden rounded-3xl border border-afi-mist bg-white shadow-card';
 
   const suggestions = ['sugg.1', 'sugg.2', 'sugg.3', 'sugg.4'].map((k) => t(k));
@@ -307,7 +458,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
           size={44}
           status
           animated
-          state={voice.listening ? 'listening' : busy ? 'thinking' : voice.speakingId ? 'speaking' : 'idle'}
+          state={voice.listening ? 'listening' : busy || voice.transcribing ? 'thinking' : voice.speakingId ? 'speaking' : 'idle'}
         />
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-bold leading-tight">{t('chat.title')}</h2>
@@ -328,7 +479,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
           aria-live="polite"
         >
           <Languages size={14} aria-hidden />
-          {detectedLang ? t('chat.detectedLang', { l: LANG_BY_CODE[detectedLang].native }) : t('chat.autoLang')}
+          {detectedLang ? t('chat.detectedLang', { l: DETECTED_LANG_META[detectedLang]?.native || detectedLang }) : t('chat.autoLang')}
         </span>
         <button
           type="button"
@@ -367,6 +518,16 @@ export default function ChatPanel({ variant = 'drawer' }) {
                 <button
                   type="button"
                   onClick={() => {
+                    requestGenRef.current += 1;
+                    abortRef.current?.abort();
+                    busyRef.current = false;
+                    setBusy(false);
+                    voice.cancelListening();
+                    voice.stopSpeaking();
+                    patchSession(currentId, (active) => ({ ...active, messages: interruptMessages(active.messages) }));
+                    setInput('');
+                    setPendingVoice(null);
+                    clearChatContext();
                     setCurrentId(s.id);
                     setShowHistory(false);
                   }}
@@ -389,7 +550,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
         <div className="flex items-start gap-2.5">
           <DalilaAvatar size={32} ring={false} />
           <div className="max-w-[85%] rounded-2xl rounded-ss-md border border-afi-mist bg-white px-3.5 py-2.5 text-sm shadow-sm">
-            {t('chat.welcome')}
+            {openingMessage(detectedLang || lang)}
           </div>
         </div>
         {messages.length === 0 && (
@@ -432,22 +593,37 @@ export default function ChatPanel({ variant = 'drawer' }) {
                     <div className="flex items-start gap-2">
                       <AlertTriangle size={16} className="mt-0.5 shrink-0 text-afi-orange" aria-hidden />
                       <div>
-                        <p>{m.content}</p>
-                        <button type="button" onClick={() => retry(m)} className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-afi-deep hover:underline">
+                        <p>{m.interrupted ? conversationCopy(lang, 'interrupted') : m.content}</p>
+                        <button type="button" disabled={busy || i < messages.length - 1} onClick={() => retry(m)} className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-afi-deep hover:underline disabled:opacity-50">
                           <RotateCcw size={12} /> {t('common.retry')}
                         </button>
                       </div>
                     </div>
+                  ) : m.streaming && !m.content ? (
+                    <div className="flex items-center gap-2 py-0.5" aria-label={t('chat.typing')}>
+                      {[0, 1, 2].map((d) => (
+                        <span key={d} className="h-2 w-2 animate-dot-bounce rounded-full bg-afi-teal" style={{ animationDelay: `${d * 0.15}s` }} />
+                      ))}
+                      <span className="ms-1 text-xs text-slate-500">{t('chat.typing')}</span>
+                    </div>
                   ) : (
-                    <MessageContent
-                      text={m.content}
-                      disabled={busy || i < messages.length - 1}
-                      onChoice={(c) => send(c)}
-                      onNavigate={() => isDrawer && window.innerWidth < 640 && closeChat()}
-                    />
+                    <>
+                      <MessageContent
+                        text={m.content}
+                        disabled={busy || m.streaming || i < messages.length - 1}
+                        onChoice={(c) => send(c)}
+                        onNavigate={() => isDrawer && window.innerWidth < 640 && closeChat()}
+                      />
+                      {m.streaming && (
+                        <span
+                          className="ms-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-afi-teal align-middle"
+                          aria-hidden
+                        />
+                      )}
+                    </>
                   )}
                 </div>
-                {!m.error && (
+                {!m.error && !m.streaming && (
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[10px] text-slate-400">
                     <span>{fmtTime(m.ts, lang)}</span>
                     {m.meta?.detected_lang && <span className="uppercase">{m.meta.detected_lang}{m.meta.script ? ` · ${m.meta.script}` : ''}</span>}
@@ -459,7 +635,12 @@ export default function ChatPanel({ variant = 'drawer' }) {
                         onClick={() =>
                           voice.speakingId === m.id
                             ? voice.stopSpeaking()
-                            : voice.speak(m.id, m.content, { replyLang: m.meta?.detected_lang, script: m.meta?.script })
+                            : voice.speak(m.id, m.content, {
+                                replyLang: m.meta?.reply_lang || m.meta?.detected_lang,
+                                script: m.meta?.script,
+                                reply_id: m.meta?.reply_id,
+                                session_id: m.meta?.session_id || currentId,
+                              })
                         }
                         className="inline-flex items-center gap-1 font-semibold text-afi-teal hover:text-afi-deep"
                       >
@@ -481,6 +662,23 @@ export default function ChatPanel({ variant = 'drawer' }) {
                       <Hand size={12} aria-hidden />
                       {t('chat.sign')}
                     </button>
+                    {voice.autoplayBlocked?.id === m.id && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          voice.speak(m.id, m.content, {
+                            replyLang: m.meta?.reply_lang || m.meta?.detected_lang,
+                            script: m.meta?.script,
+                            reply_id: m.meta?.reply_id,
+                            session_id: m.meta?.session_id || currentId,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-md bg-afi-teal/10 px-2 py-0.5 font-semibold text-afi-teal hover:bg-afi-teal/20"
+                      >
+                        <Volume2 size={11} />
+                        {t('chat.play')}
+                      </button>
+                    )}
                   </div>
                 )}
                 {voice.speakingId === m.id && voice.dialectNotice && (
@@ -492,7 +690,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
           )
         )}
 
-        {busy && (
+        {busy && !messages.some((m) => m.streaming) && (
           <div className="flex items-center gap-2.5" aria-label={t('chat.typing')}>
             <DalilaAvatar size={32} ring={false} />
             <div className="flex items-center gap-2 rounded-2xl rounded-ss-md border border-afi-mist bg-white px-3.5 py-3">
@@ -505,15 +703,15 @@ export default function ChatPanel({ variant = 'drawer' }) {
         )}
       </div>
 
-      {/* Voice status / recognized text */}
-      {(voice.listening || voice.interim) && (
+      {/* Voice status / transcribing / recognized text */}
+      {(voice.listening || voice.transcribing || voice.interim) && (
         <div className="mx-3 mb-2 rounded-xl border border-afi-cyan/40 bg-afi-cyan/5 px-3 py-2" aria-live="assertive">
           <p className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wide text-afi-blue">
             <span className="relative flex h-2.5 w-2.5">
-              <span className="absolute inline-flex h-full w-full animate-pulse-ring rounded-full bg-afi-orange" />
-              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-afi-orange" />
+              <span className={`absolute inline-flex h-full w-full animate-pulse-ring rounded-full ${voice.transcribing ? 'bg-afi-teal' : 'bg-afi-orange'}`} />
+              <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${voice.transcribing ? 'bg-afi-teal' : 'bg-afi-orange'}`} />
             </span>
-            {voice.listening ? t('chat.listening') : t('chat.recognized')}
+            {voice.transcribing ? 'Transcription...' : voice.listening ? t('chat.listening') : t('chat.recognized')}
           </p>
           {voice.interim && <p dir="auto" className="mt-1 text-sm text-afi-ink">{voice.interim}</p>}
         </div>
@@ -521,7 +719,7 @@ export default function ChatPanel({ variant = 'drawer' }) {
       {voice.error && (
         <div className="mx-3 mb-2 flex items-start gap-2 rounded-xl border border-afi-orange/30 bg-afi-orange/5 px-3 py-2 text-xs text-afi-ink" role="alert">
           <MicOff size={14} className="mt-0.5 shrink-0 text-afi-orange" aria-hidden />
-          <span className="flex-1">{voice.error === 'denied' ? t('chat.micDenied') : t('chat.micUnavailable')}</span>
+          <span className="flex-1">{voice.error === 'busy' ? conversationCopy(lang, 'busy') : voice.error === 'denied' ? t('chat.micDenied') : t('chat.micUnavailable')}</span>
           <button type="button" onClick={() => voice.setError(null)} aria-label={t('common.close')}><X size={14} /></button>
         </div>
       )}
@@ -539,6 +737,9 @@ export default function ChatPanel({ variant = 'drawer' }) {
       )}
 
       {/* Composer */}
+      {pendingVoice && <section className="mx-3 mb-2 rounded-xl border border-afi-orange/40 bg-amber-50 p-3 text-sm" role="status"><p className="font-semibold">{conversationCopy(lang, 'review')}</p><p className="mt-1 text-xs">{conversationCopy(lang, 'reviewHint')}</p><div className="mt-2 flex gap-2"><button type="button" className="btn-primary px-3 py-2 text-xs" disabled={busy || !input.trim()} onClick={() => send(input, { provenance: 'voice', voiceLang: pendingVoice.meta.detected_lang, voiceScript: pendingVoice.meta.script, asrMeta: pendingVoice.meta, voiceReviewed: true })}>{conversationCopy(lang, 'confirm')}</button><button type="button" className="btn-ghost px-3 py-2 text-xs" onClick={() => { setPendingVoice(null); setInput(''); }}>{conversationCopy(lang, 'discard')}</button></div></section>}
+      {voice.listening && <p className="px-3 pb-2 text-xs text-slate-500">{conversationCopy(lang, 'recordingHint')}</p>}
+      <details className="border-t border-afi-mist px-3 py-2 text-xs text-slate-500"><summary>{conversationCopy(lang, 'insights')}</summary><p className="mt-2">{conversationCopy(lang, 'insightsHint')}</p><label className="mt-2 flex items-center gap-2"><input type="checkbox" checked={allowInsights} onChange={(e) => setAllowInsights(e.target.checked)} />{conversationCopy(lang, 'insights')}</label></details>
       <form
         className="flex items-end gap-2 border-t border-afi-mist p-3"
         onSubmit={(e) => {

@@ -158,7 +158,7 @@ export default function Compare() {
     <>
       <PageHeader title={t('compare.title')} subtitle={t('compare.subtitle')} />
       <div className="container-afi mt-6 space-y-4">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+        <div className="relative z-40 flex flex-col gap-3 lg:flex-row lg:items-center">
           <AddItemSearch zones={all} />
           <p className="text-xs text-slate-500 lg:flex-1">{t('compare.lotsHint')}</p>
           {compare.length > 0 && (
@@ -208,11 +208,13 @@ export default function Compare() {
               {state === 'loading' && <Loader2 size={16} className="animate-spin text-afi-teal" aria-label={t('common.loading')} />}
             </div>
 
-            {items.length > 0 ? (
-              <CompareTable items={items} rows={rows} orientation={orient} onRemove={removeCompare} />
-            ) : (
-              <div className="card h-64 animate-pulse" aria-busy="true" />
-            )}
+            <div className="relative z-0">
+              {items.length > 0 ? (
+                <CompareTable items={items} rows={rows} orientation={orient} onRemove={removeCompare} />
+              ) : (
+                <div className="card h-64 animate-pulse" aria-busy="true" />
+              )}
+            </div>
 
             {/* PDF pre-dossier with visible progress and result */}
             <div className="card flex flex-col gap-3 p-4 sm:flex-row sm:items-center">

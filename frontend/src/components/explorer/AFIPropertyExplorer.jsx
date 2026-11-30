@@ -84,7 +84,8 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
     () => ({
       video: !!videoUrl,
       map: !!property?.gps,
-      sim: true,
+      // Illustrative animation is not offered as a choice; only a fallback when there is no video and no GPS.
+      sim: !videoUrl && !property?.gps,
     }),
     [videoUrl, property]
   );
@@ -118,8 +119,8 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
     }
     gsap.fromTo(
       el.querySelectorAll('[data-anim]'),
-      { autoAlpha: 0, y: 24 },
-      { autoAlpha: 1, y: 0, duration: 0.6, stagger: 0.07, ease: 'power3.out' }
+      { autoAlpha: 0, y: 12 },
+      { autoAlpha: 1, y: 0, duration: 0.22, stagger: 0.025, ease: 'power3.out' }
     );
   }, [stage, property?.key, reduceMotion]);
 
@@ -157,7 +158,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
     if (!property) return;
     const my = ++runId.current;
     if (!noAnim() && overviewRef.current) {
-      await gsap.to(overviewRef.current.querySelectorAll('[data-anim]'), { autoAlpha: 0, y: -16, duration: 0.35, stagger: 0.04 });
+      await gsap.to(overviewRef.current.querySelectorAll('[data-anim]'), { autoAlpha: 0, y: -10, duration: 0.14, stagger: 0.015 });
     }
     if (my !== runId.current) return;
     setStage('flight');
@@ -178,13 +179,10 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
       const target = [property.gps.lat, property.gps.long];
       const m = mapRef.current;
       if (!m) return;
-      setProgress(0.15);
-      await m.flyTo([property.gps.lat + 0.6, property.gps.long - 0.4], 8, { duration: 2.2 });
-      if (my !== runId.current) return;
-      setProgress(0.55);
+      setProgress(0.35);
       const coords = property.boundary || property.groupBoundaries?.flat() || property.zoneBoundary;
-      if (coords?.length) await m.fitBounds(coords, { maxZoom: property.kind === 'zone' ? 15 : 17, duration: 2.4, ...panelPadding() });
-      else await m.flyTo(target, 15, { duration: 2.4 });
+      if (coords?.length) await m.fitBounds(coords, { maxZoom: property.kind === 'zone' ? 15 : 17, duration: 0.9, ...panelPadding() });
+      else await m.flyTo(target, 15, { duration: 0.9 });
     } else {
       setProgress(0.3);
       await simRef.current?.play();
@@ -214,7 +212,7 @@ export default function AFIPropertyExplorer({ property, properties = [], onSelec
   const backToOverview = useCallback(async () => {
     const my = ++runId.current;
     if (!noAnim() && arrivedRef.current) {
-      await gsap.to(arrivedRef.current.querySelectorAll('[data-anim]'), { autoAlpha: 0, y: 16, duration: 0.3, stagger: 0.03 });
+      await gsap.to(arrivedRef.current.querySelectorAll('[data-anim]'), { autoAlpha: 0, y: 10, duration: 0.14, stagger: 0.015 });
     }
     if (mode === 'video' && videoRef.current) {
       const v = videoRef.current;
