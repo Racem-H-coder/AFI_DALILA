@@ -1,0 +1,48 @@
+name: Dalila CI (Synthetic Demo)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements.txt
+      - name: Generate 100% synthetic demo dataset
+        run: python -m backend.db.seed_demo
+      - name: Run synthetic & lexicon backend tests
+        env:
+          DALILA_SKIP_ASR_WARMUP: "1"
+        run: |
+          python -m pytest \
+            backend/tests/test_tunisian_lexicon.py \
+            backend/tests/test_synthetic_demo.py \
+            backend/tests/test_evaluation_guide.py \
+            backend/tests/test_off_topic_boundaries.py \
+            -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build frontend
+        run: npm run build

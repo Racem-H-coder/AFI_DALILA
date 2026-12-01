@@ -1,7 +1,7 @@
 """Extract text, articles, allowed/forbidden activities, and zone metadata from all 23 PDFs
 in data/cahier_charges/ into data/zone_cahiers_index.json.
 
-Uses PyMuPDF text extraction first, and automatically falls back to native Windows French OCR
+Uses pypdf text extraction first, and optionally falls back to PyMuPDF + native Windows French OCR
 (backend/db/win_ocr.ps1) for scanned image PDFs so Dalila can cite exact zone articles.
 
 Usage:
@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import pymupdf
+from pypdf import PdfReader
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 CAHIERS_DIR = PROJECT_ROOT / "data" / "cahier_charges"
@@ -292,11 +292,10 @@ def index_all_cahiers(
         page_count = 0
         error_msg: str | None = None
         try:
-            doc = pymupdf.open(str(pdf_path))
-            page_count = len(doc)
-            for i, page in enumerate(doc):
-                pages_text.append((i + 1, page.get_text("text") or ""))
-            doc.close()
+            reader = PdfReader(str(pdf_path))
+            page_count = len(reader.pages)
+            for i, page in enumerate(reader.pages):
+                pages_text.append((i + 1, page.extract_text() or ""))
         except Exception as exc:
             error_msg = str(exc)
 
@@ -329,32 +328,41 @@ def index_all_cahiers(
 
     # Second pass: batch Windows native OCR on scanned PDFs (100% of pages for flagship zones or full_pages=True)
     if scanned_indices and os.name == "nt" and WIN_OCR_SCRIPT.exists():
-        tmp_dir = Path(tempfile.mkdtemp(prefix="dalila_ocr_"))
-        img_dir = tmp_dir / "pages"
-        img_dir.mkdir(parents=True, exist_ok=True)
-        out_json = tmp_dir / "ocr_results.json"
         try:
-            for idx in scanned_indices:
-                rec = pdf_records[idx]
-                doc = pymupdf.open(str(rec["pdf_path"]))
-                is_flagship = rec.get("zone_code") in FLAGSHIP_ZONE_CODES
-                n_pages = len(doc) if (full_pages or is_flagship) else min(len(doc), OCR_MAX_PAGES_PER_PDF)
-                for p in range(n_pages):
-                    pix = doc[p].get_pixmap(dpi=OCR_DPI)
-                    pix.save(str(img_dir / f"pdf{idx:02d}_p{p + 1:03d}.png"))
-                rec["ocr_pages_processed"] = n_pages
-                doc.close()
+            import pymupdf
+        except ImportError:
+            print(
+                "Note: optional scanned-PDF rasterization requires 'pymupdf' "
+                "(AGPLv3 or commercial license); skipping OCR rasterization."
+            )
+            pymupdf = None  # type: ignore[assignment]
+        if pymupdf is not None:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="dalila_ocr_"))
+            img_dir = tmp_dir / "pages"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            out_json = tmp_dir / "ocr_results.json"
+            try:
+                for idx in scanned_indices:
+                    rec = pdf_records[idx]
+                    doc = pymupdf.open(str(rec["pdf_path"]))
+                    is_flagship = rec.get("zone_code") in FLAGSHIP_ZONE_CODES
+                    n_pages = len(doc) if (full_pages or is_flagship) else min(len(doc), OCR_MAX_PAGES_PER_PDF)
+                    for p in range(n_pages):
+                        pix = doc[p].get_pixmap(dpi=OCR_DPI)
+                        pix.save(str(img_dir / f"pdf{idx:02d}_p{p + 1:03d}.png"))
+                    rec["ocr_pages_processed"] = n_pages
+                    doc.close()
 
-            ocr_map = run_windows_ocr_batch(img_dir, out_json)
-            for idx in scanned_indices:
-                rec = pdf_records[idx]
-                ocr_pages: list[tuple[int, str]] = []
-                for p in range(1, rec["ocr_pages_processed"] + 1):
-                    key = f"pdf{idx:02d}_p{p:03d}.png"
-                    ocr_pages.append((p, ocr_map.get(key, "")))
-                rec["pages_text"] = ocr_pages
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+                ocr_map = run_windows_ocr_batch(img_dir, out_json)
+                for idx in scanned_indices:
+                    rec = pdf_records[idx]
+                    ocr_pages: list[tuple[int, str]] = []
+                    for p in range(1, rec["ocr_pages_processed"] + 1):
+                        key = f"pdf{idx:02d}_p{p:03d}.png"
+                        ocr_pages.append((p, ocr_map.get(key, "")))
+                    rec["pages_text"] = ocr_pages
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # Third pass: structure metadata, articles, allowed/forbidden activities
     entries: list[dict[str, Any]] = []

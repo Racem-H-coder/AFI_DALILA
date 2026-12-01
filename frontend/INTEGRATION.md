@@ -1,6 +1,6 @@
 # Dalila — Intégration front-end ↔ backend
 
-État au 27/11/2026 : **toutes les pages fonctionnent sur les données réelles** (`data/afi.db`) et les services du backend FastAPI.
+État : **toutes les pages fonctionnent sur les données SQLite locales** (`data/afi.db` réel autorisé, ou jeu synthétique généré par `python -m backend.db.seed_demo`) et les services du backend FastAPI.
 
 ## 1. Lancer
 
@@ -16,7 +16,7 @@ python -m venv .venv
 cd frontend && npm install && npm run dev        # http://localhost:5173
 ```
 
-Prérequis données (non versionnées, `.gitignore`) : `data/afi.db`, `data/dalila_ontology.ttl`, `data/zone_cahiers_index.json`, `data/cahier_charges/*.pdf`, et `.env` à la racine (dont `AFI_ADMIN_TOKEN`).
+Prérequis données (non versionnées, `.gitignore`) : soit générer le jeu synthétique via `.venv/Scripts/python -m backend.db.seed_demo`, soit disposer des ressources autorisées (`data/afi.db`, `data/dalila_ontology.ttl`, `data/zone_cahiers_index.json`, `data/cahier_charges/*.pdf`) et de `.env` à la racine (dont `AFI_ADMIN_TOKEN` pour l'espace staff).
 
 Le proxy Vite envoie `/carte`, `/api`, `/health` et `/data` vers `http://localhost:8000`.
 
@@ -63,8 +63,8 @@ Nouveau module : il **importe** l'`app` de `backend/main.py` et lui ajoute des r
 
 | Constat | Effet visible | Piste |
 |---|---|---|
-| `de`, `dz`, `ly`, `tr` désactivés dans `LANGUAGE_REGISTRY` (`v1_enabled: False`) | Une question en allemand ou en turc reçoit une réponse en français | Activer ces langues dans le backend |
-| Ollama non joignable sur la machine de test | Le chat répond via `deterministic_fallback` (correct, sans reformulation par le LLM) | Lancer Ollama + `qwen3:8b`, ou une clé Groq/Gemini dans `.env` |
+| `de`, `dz`, `ly`, `tr`, `es`, `it` | L'interface web propose `TN/FR/EN/AR` (repli EN sur contrôles non traduits) ; le backend détecte et gère les gabarits sur 10 langues/dialectes | Aligner les sélecteurs d'interface si besoin |
+| `CHAT_REWRITE_ENABLED=false` (défaut) | Le chat répond de façon déterministe à partir des outils (rapide et sans appel LLM) | Passer `CHAT_REWRITE_ENABLED=true` avec Ollama / Groq / Gemini si souhaité |
 | `zone_kml` vide | Pas de limite officielle de zone, seulement l'enveloppe des lots | Importer les KML de zones |
 | Aucune vidéo aérienne | Mode « vidéo » seulement via un MP4 chargé localement | Champ `video` déjà prévu dans `GET /api/zones/{id}` |
 | Certaines zones ont `prixunitaire = 0` (ex. Gabès) | « Prix : Non disponible » | Compléter la donnée |
