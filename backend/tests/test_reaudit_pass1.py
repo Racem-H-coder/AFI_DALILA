@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -24,7 +25,7 @@ from backend.services import ontology as ontology_mod
 
 REAL_DB = PROJECT_ROOT / "data" / "afi.db"
 REAL_TTL = PROJECT_ROOT / "data" / "dalila_ontology.ttl"
-FP_CHECKS_PATH = Path(r"C:\Users\medra\Documents\ChatGPT\hackaton_agentic\qa\reaudit_sprints_20261127_231111\qa\verifier_false_positive_checks.json")
+FP_CHECKS_PATH = Path(os.environ.get("DALILA_FP_CHECKS_PATH", PROJECT_ROOT / "qa" / "verifier_false_positive_checks.json"))
 
 
 def _sha256(path: Path) -> str:

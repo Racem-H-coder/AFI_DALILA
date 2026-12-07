@@ -2893,7 +2893,8 @@ def _handle_chat_impl(
         governorate, all_governorates, matched_zone_name, sector = None, [], None, None
     is_out_of_scope_personal = bool(OUT_OF_SCOPE_PERSONAL_RE.search(clean_message)) or is_off_topic_general
     is_gibberish_turn = (not is_off_topic_general and not discovery_answer_handled
-                        and not re.fullmatch(r'\s*[\d\s.,]+\s*', original_clean_message)
+                        and not (re.fullmatch(r'\s*[\d\s.,]+\s*', original_clean_message)
+                                 and re.search(r'\d', original_clean_message))
                         and _is_gibberish(original_clean_message))
     foreign_budget = FOREIGN_CURRENCY_RE.search(original_clean_message)
 
